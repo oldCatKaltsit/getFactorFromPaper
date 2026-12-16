@@ -15,29 +15,34 @@
     "model": "deepseek-v4.1-flash-1214",
     "api_key_env": "LOCAL_DEEPSEEK_1214_KEY",
     "pricing_rmb_per_1m": {
-      "input_miss": 0.0,
-      "input_hit": 0.0,
-      "output": 0.0
+      "input_miss": 0,
+      "input_hit": 0,
+      "output": 0
     }
   },
   "pricing_rmb_per_1m": {
-    "input_miss": 2.0,
+    "input_miss": 2,
     "input_hit": 0.2,
-    "output": 3.0
+    "output": 3
   },
   "concurrency": {
     "max_workers": 50,
-    "requests_per_second": 25.0,
+    "requests_per_second": 25,
     "max_retries": 3,
     "retry_backoff_sec": 1.5,
     "syntax_repair_retries": 1
   },
   "budget": {
-    "max_cost_rmb": 20.0,
+    "max_cost_rmb": 20,
     "max_total_tokens": 12000000
   },
   "ingest": {
-    "arxiv_categories": ["q-fin.PM", "q-fin.ST", "q-fin.TR", "q-fin.CP"],
+    "arxiv_categories": [
+      "q-fin.PM",
+      "q-fin.ST",
+      "q-fin.TR",
+      "q-fin.CP"
+    ],
     "arxiv_keywords": [
       "cross-sectional stock return",
       "alpha factor",
@@ -47,5 +52,33 @@
     ],
     "max_pages_per_doc": 6,
     "max_chars_per_doc": 14000
+  },
+  "scheduler": {
+    "search_hours": 2,
+    "search_results": 100,
+    "history_pages": 10,
+    "workers": 5,
+    "batch_size": 50,
+    "retries": 3,
+    "daily_rmb": 5,
+    "daily_tokens": 3000000,
+    "report_hour": 18,
+    "max_backlog": 200,
+    "crossref_results": 20,
+    "catalog": false,
+    "report_keywords": [
+      "多因子",
+      "因子挖掘",
+      "动量因子",
+      "量化选股",
+      "行业轮动",
+      "因子选股",
+      "量价因子",
+      "金融工程",
+      "选股模型",
+      "因子构建"
+    ],
+    "report_downloads": 0,
+    "report_index": true
   }
 }

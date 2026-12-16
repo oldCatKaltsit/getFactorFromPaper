@@ -48,6 +48,7 @@ def generate_usage_report(store: StateStore, output_dir: Path) -> Path:
 
     lines = [
         "# AI 使用时长与 Token 支出损耗报告",
+        "> dsh-headless-estimate 按提示和返回的 UTF-8 字节数估算，无法读取 DSH 内部用量。混合统计仅供规划，请核对真实账单。",
         "",
         f"> 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | 数据源：`{store.db_path.name}`",
         "",

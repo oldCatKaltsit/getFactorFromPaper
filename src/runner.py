@@ -84,8 +84,33 @@ class FactorMiningRunner:
         self._stats_lock = threading.Lock()
         self._budget_tripped = False
 
+        self.guard = None
+        self.retry_limit = 3
+
+    def _call(self, prompt, worker_id, run_id, article_id, stage):
+        reservation = None
+        if self.guard:
+            reservation = self.guard.reserve(self.system_prompt, prompt)
+            if reservation is None:
+                self._budget_tripped = True
+                self._stop_event.set()
+                return None
+        try:
+            resp = self.client.chat(self.system_prompt, prompt)
+            cost, tripped = hook_record_telemetry(
+                self.store, run_id=run_id, worker_id=worker_id, article_id=article_id,
+                stage=stage, model=resp.model, prompt_tokens=resp.prompt_tokens,
+                cached_tokens=resp.cached_tokens, completion_tokens=resp.completion_tokens,
+                latency_ms=resp.latency_ms, status=resp.status, pricing=self.pricing,
+                budget=self.budget, error_msg=resp.error_msg,
+            )
+            return resp, cost, tripped
+        finally:
+            if reservation is not None:
+                self.guard.release(reservation)
+
     def _process_one(self, article: dict[str, Any], worker_id: str, run_id: str) -> dict[str, Any]:
-        if self._stop_event.is_set():
+        if self._stop_event.is_set() or (self.guard and self.stop_file.exists()):
             return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
 
         article_id = article["article_id"]
@@ -122,23 +147,10 @@ class FactorMiningRunner:
         user_prompt = build_user_prompt(article, selected_pages, sliced_text)
 
         # Call LLM (Variable Intelligence layer)
-        resp = self.client.chat(self.system_prompt, user_prompt)
-        cost, tripped = hook_record_telemetry(
-            self.store,
-            run_id=run_id,
-            worker_id=worker_id,
-            article_id=article_id,
-            stage="extract",
-            model=resp.model,
-            prompt_tokens=resp.prompt_tokens,
-            cached_tokens=resp.cached_tokens,
-            completion_tokens=resp.completion_tokens,
-            latency_ms=resp.latency_ms,
-            status=resp.status,
-            pricing=self.pricing,
-            budget=self.budget,
-            error_msg=resp.error_msg,
-        )
+        result = self._call(user_prompt, worker_id, run_id, article_id, "extract")
+        if result is None:
+            return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+        resp, cost, tripped = result
         tokens_used = resp.prompt_tokens + resp.completion_tokens
         cost_used = cost
         if tripped:
@@ -195,23 +207,12 @@ class FactorMiningRunner:
                     f"未通过静态语法校验，错误原因：{dsl.reason}。\n"
                     f"请仅修正语法错误（禁止使用 Python 语法或编造算子），返回严格 JSON: {{\"formula_expr\": \"...\"}}。"
                 )
-                r_resp = self.client.chat(self.system_prompt, repair_prompt)
-                r_cost, r_tripped = hook_record_telemetry(
-                    self.store,
-                    run_id=run_id,
-                    worker_id=worker_id,
-                    article_id=article_id,
-                    stage="repair",
-                    model=r_resp.model,
-                    prompt_tokens=r_resp.prompt_tokens,
-                    cached_tokens=r_resp.cached_tokens,
-                    completion_tokens=r_resp.completion_tokens,
-                    latency_ms=r_resp.latency_ms,
-                    status=r_resp.status,
-                    pricing=self.pricing,
-                    budget=self.budget,
-                    error_msg=r_resp.error_msg,
-                )
+                repair = self._call(repair_prompt, worker_id, run_id, article_id, "repair")
+                if repair is None:
+                    # Defer this paper rather than treating budget exhaustion as a DSL error.
+                    return {"status": "budget_stopped", "accepted": accepted, "blocked": blocked,
+                            "gaps": gaps, "tokens": tokens_used, "cost": cost_used}
+                r_resp, r_cost, r_tripped = repair
                 tokens_used += r_resp.prompt_tokens + r_resp.completion_tokens
                 cost_used += r_cost
                 if r_tripped:
@@ -295,8 +296,8 @@ class FactorMiningRunner:
         mode: str = "batch",
         notes: str = "",
     ) -> dict[str, Any]:
-        articles = self.store.fetch_pending_articles(limit=limit, include_failed=include_failed)
-        run_id = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{mode}_w{self.max_workers}"
+        articles = self.store.fetch_pending_articles(limit=limit, include_failed=include_failed, retry_limit=self.retry_limit)
+        run_id = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{mode}_w{self.max_workers}"
         provider_name = "mock" if isinstance(self.client, MockLLMClient) else self.config.get("provider", {}).get("name", "deepseek-api")
         self.store.start_run(run_id, mode, provider_name, self.client.model, self.max_workers, notes=notes)
 
@@ -321,7 +322,14 @@ class FactorMiningRunner:
                     for i, art in enumerate(articles)
                 }
                 for fut in concurrent.futures.as_completed(future_map):
-                    res = fut.result()
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        self.store.update_article_status(
+                            future_map[fut]["article_id"], "FAILED",
+                            error_msg=type(exc).__name__, inc_retry=True)
+                        stats["worker_errors"] = stats.get("worker_errors", 0) + 1
+                        continue
                     if res["status"] == "done":
                         stats["articles_done"] += 1
                     stats["factors_accepted"] += res["accepted"]
@@ -355,12 +363,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ing.add_argument("--inbox", type=Path, default=PACKAGE_ROOT / "inbox")
 
     p_run = sub.add_parser("run", help="Run concurrent factor extraction batch or 7x24 daemon")
-    p_run.add_argument("--workers", type=int, default=None, help="Override max concurrent agents (default 50)")
-    p_run.add_argument("--limit", type=int, default=100, help="Max articles per batch")
+    p_run.add_argument("--workers", type=int, default=None, help="Override max concurrent agents (default 5 for daemon)")
+    p_run.add_argument("--limit", type=int, default=None, help="Max articles per batch")
     p_run.add_argument("--max-cost-rmb", type=float, default=None, help="Override budget circuit-breaker (RMB)")
     p_run.add_argument("--preset", type=str, default=None, help="Config preset e.g. local_1214_preset")
     p_run.add_argument("--mock", action="store_true", help="Use offline MockLLMClient (0 API cost)")
     p_run.add_argument("--retry-failed", action="store_true")
+    p_run.add_argument("--collect-only", action="store_true", help="Fetch and enqueue without model calls")
+    p_run.add_argument("--dsh", action="store_true", help="Run DSH headless extraction in daemon mode")
+    p_run.add_argument("--offline", action="store_true", help="Disable network ingestion in daemon")
     p_run.add_argument("--daemon", action="store_true", help="Run 7x24 continuous loop")
     p_run.add_argument("--interval", type=int, default=1800, help="Daemon poll interval in seconds")
     p_run.add_argument("--max-cycles", type=int, default=0, help="Stop daemon after N cycles (0=infinite)")
@@ -377,6 +388,15 @@ def main(argv: list[str] | None = None) -> int:
     p_com.add_argument("--with-report", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.config and not args.config.is_file():
+        parser.error("Config file not found")
+    if args.cmd == "run" and args.collect_only and (args.mock or args.dsh or not args.daemon):
+        parser.error("--collect-only requires --daemon without --mock or --dsh")
+    if args.cmd == "run" and args.dsh and (args.mock or args.preset or not args.daemon):
+        parser.error("Use --dsh with --daemon only, without --mock or --preset")
+    if args.cmd == "run" and args.daemon:
+        from .scheduler import serve
+        return serve(args, load_config(args.config))
     config = load_config(args.config)
     with StateStore(args.db) as store:
         return _dispatch_cli(args, config, store)
@@ -426,28 +446,9 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
             max_workers=args.workers,
         )
 
-        if not args.daemon:
-            res = runner.run_batch(
-                limit=args.limit,
-                include_failed=args.retry_failed,
-                mode="mock" if args.mock else "batch",
-            )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-
-        # 7x24 daemon loop
-        cycle = 0
-        while True:
-            cycle += 1
-            ingest_inbox(store, PACKAGE_ROOT / "inbox")
-            res = runner.run_batch(limit=args.limit, include_failed=args.retry_failed, mode="daemon", notes=f"cycle={cycle}")
-            print(json.dumps({"cycle": cycle, **res}, ensure_ascii=False), flush=True)
-            if res.get("budget_tripped"):
-                print("[CIRCUIT BREAKER] Budget cap reached. Daemon stopped safely.", file=sys.stderr)
-                break
-            if args.max_cycles > 0 and cycle >= args.max_cycles:
-                break
-            time.sleep(args.interval)
+        res = runner.run_batch(limit=args.limit or 100, include_failed=args.retry_failed,
+                               mode="mock" if args.mock else "batch")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "export":
@@ -582,3 +583,4 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

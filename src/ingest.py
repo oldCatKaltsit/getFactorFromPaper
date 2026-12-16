@@ -31,7 +31,9 @@ def ingest_arxiv(
     keywords: list[str],
     max_results: int = 30,
     download_pdf: bool = True,
-    delay_sec: float = 1.0,
+    delay_sec: float = 3.1,
+    start: int = 0,
+    on_progress=None,
 ) -> dict[str, int]:
     """Query arXiv API for q-fin factor papers and optionally download open-access PDFs."""
     download_dir.mkdir(parents=True, exist_ok=True)
@@ -42,7 +44,7 @@ def ingest_arxiv(
     params = urllib.parse.urlencode(
         {
             "search_query": search_query,
-            "start": 0,
+            "start": start,
             "max_results": max_results,
             "sortBy": "submittedDate",
             "sortOrder": "descending",
@@ -57,13 +59,25 @@ def ingest_arxiv(
     skipped = 0
     failed = 0
 
-    for entry in root.findall("atom:entry", ATOM_NS):
+    if root.tag != "{http://www.w3.org/2005/Atom}feed":
+        raise ValueError("Invalid arXiv response")
+    entries = root.findall("atom:entry", ATOM_NS)
+    for entry in entries:
+        if on_progress:
+            on_progress()
         raw_id = (entry.findtext("atom:id", "", ATOM_NS) or "").strip()
         m = re.search(r"arxiv\.org/abs/([^\s/]+)", raw_id)
         arxiv_id = m.group(1) if m else sha256_text(raw_id)[:12]
+        if not m or not re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", arxiv_id):
+            if "api/errors" in raw_id or not m:
+                raise ValueError("arXiv rejected query")
+            continue
         base_id = re.sub(r"v\d+$", "", arxiv_id)
         article_id = f"arxiv_{re.sub(r'[^A-Za-z0-9._-]', '_', base_id)}"
 
+        if store.has_article(article_id):
+            skipped += 1
+            continue
         title = " ".join((entry.findtext("atom:title", "", ATOM_NS) or "").split())
         summary = " ".join((entry.findtext("atom:summary", "", ATOM_NS) or "").split())
         published = (entry.findtext("atom:published", "", ATOM_NS) or "")[:10]
@@ -87,16 +101,21 @@ def ingest_arxiv(
                 status = "READY"
             else:
                 try:
+                    time.sleep(delay_sec)
                     pdf_bytes = _http_get(pdf_url, timeout=45)
                     if pdf_bytes[:4] == b"%PDF":
-                        local_file.write_bytes(pdf_bytes)
+                        part = local_file.with_suffix(".part")
+                        part.write_bytes(pdf_bytes)
+                        part.replace(local_file)
                         sha = sha256_bytes(pdf_bytes)
                         local_path = str(local_file)
                         status = "READY"
                         downloaded += 1
                     else:
                         raise ValueError("Response is not a PDF")
-                except Exception:
+                except Exception as exc:
+                    if getattr(exc, "code", None) == 429:
+                        raise
                     # Fallback: save abstract text cleanly so pipeline can inspect without crashing
                     abstract_file.write_text(
                         f"Title: {title}\nAuthors: {authors}\nPublished: {published}\nURL: {abs_url}\n\nAbstract:\n{summary}\n",
@@ -106,8 +125,6 @@ def ingest_arxiv(
                     local_path = str(abstract_file)
                     status = "READY"
                     failed += 1
-                if delay_sec > 0:
-                    time.sleep(delay_sec)
         else:
             abstract_file.write_text(
                 f"Title: {title}\nAuthors: {authors}\nPublished: {published}\nURL: {abs_url}\n\nAbstract:\n{summary}\n",
@@ -135,7 +152,7 @@ def ingest_arxiv(
         else:
             skipped += 1
 
-    return {"added": added, "downloaded": downloaded, "skipped": skipped, "fallback_abstract": failed}
+    return {"added": added, "downloaded": downloaded, "skipped": skipped, "fallback_abstract": failed, "received": len(entries)}
 
 
 def ingest_catalog_seeds(
@@ -156,6 +173,8 @@ def ingest_catalog_seeds(
 
     for item in entries:
         article_id = f"cat_{item['id']}"
+        if store.has_article(article_id):
+            continue
         title = item.get("title", "")
         authors = "; ".join(item.get("authors", []))
         institution = item.get("institution", "")
@@ -237,13 +256,20 @@ def ingest_inbox(store: StateStore, inbox_dir: Path) -> dict[str, int]:
     for path in sorted(inbox_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in (".pdf", ".txt", ".md", ".html", ".htm"):
             continue
+        if not path.resolve().is_relative_to(inbox_dir.resolve()):
+            continue
+        parts = path.relative_to(inbox_dir).parts
+        source = parts[0].lower() if len(parts) > 1 else ""
+        channels = {"fxbaogao","hibor","eastmoney","yanbaocool","robo","wind",
+                    "ths","bloomberg","cninfo","scholar","other"}
+        channel = "inbox_" + source if source in channels else "inbox"
         raw = path.read_bytes()
         sha = sha256_bytes(raw)
         article_id = f"inbox_{sha[:12]}"
         is_new = store.upsert_article(
             article_id=article_id,
             work_id=f"local:{path.name}",
-            source_kind="inbox",
+            source_kind=channel,
             title=path.stem,
             institution="local_inbox",
             local_path=str(path.resolve()),

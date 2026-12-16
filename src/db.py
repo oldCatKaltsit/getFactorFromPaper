@@ -182,6 +182,12 @@ class StateStore:
                 self._conn.rollback()
                 raise
 
+    def has_article(self, article_id: str) -> bool:
+        with self.transaction() as conn:
+            return conn.execute(
+                "SELECT 1 FROM articles WHERE article_id = ?", (article_id,)
+            ).fetchone() is not None
+
     def upsert_article(
         self,
         article_id: str,
@@ -266,13 +272,13 @@ class StateStore:
                 ),
             )
 
-    def fetch_pending_articles(self, limit: int = 100, include_failed: bool = False) -> list[dict[str, Any]]:
+    def fetch_pending_articles(self, limit: int = 100, include_failed: bool = False, retry_limit: int = 3) -> list[dict[str, Any]]:
         statuses = ("PENDING", "READY", "FAILED") if include_failed else ("PENDING", "READY")
         placeholders = ",".join("?" for _ in statuses)
         with self.transaction() as conn:
             rows = conn.execute(
-                f"SELECT * FROM articles WHERE status IN ({placeholders}) ORDER BY created_at ASC LIMIT ?",
-                (*statuses, limit),
+                f"SELECT * FROM articles WHERE status IN ({placeholders}) AND (status != 'FAILED' OR retry_count <= ?) ORDER BY updated_at, article_id LIMIT ?",
+                (*statuses, retry_limit, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
