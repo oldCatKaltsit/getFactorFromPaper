@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "source": "因子算子库建设建议 (因子库.pdf)",
+  "operators": {
+    "add": {"category": "基础数学", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "sub": {"category": "基础数学", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "mul": {"category": "基础数学", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "div": {"category": "基础数学", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "log": {"category": "基础数学", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "none"},
+    "abs": {"category": "基础数学", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "none"},
+    "sqrt": {"category": "基础数学", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "none"},
+    "sign": {"category": "基础数学", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "none"},
+    "max": {"category": "基础数学", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none", "note": "双参取大或分母保护，窗口最大请用 ts_max"},
+    "min": {"category": "基础数学", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none", "note": "双参取小，窗口最小请用 ts_min"},
+
+    "delay": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "allow_zero_window": true, "grouping": "stock", "non_negative_lag": true},
+    "delta": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_mean": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_std": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_max": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_min": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_sum": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_median": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "ts_rank": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "product": {"category": "时间序列", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+
+    "rank": {"category": "截面", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "date"},
+    "zscore": {"category": "截面", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "date"},
+    "winsorize": {"category": "截面", "priority": "P0", "arity": [1, 3], "window_arg": null, "grouping": "date"},
+    "cs_median": {"category": "截面", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "date"},
+
+    "stddev": {"category": "统计与回归", "priority": "P0", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+    "correlation": {"category": "统计与回归", "priority": "P0", "arity": [3, 3], "window_arg": 2, "grouping": "stock"},
+    "covariance": {"category": "统计与回归", "priority": "P0", "arity": [3, 3], "window_arg": 2, "grouping": "stock"},
+    "ols_slope": {"category": "统计与回归", "priority": "P0", "arity": [3, 3], "window_arg": 2, "grouping": "stock"},
+    "ols_resid": {"category": "统计与回归", "priority": "P0", "arity": [3, 3], "window_arg": 2, "grouping": "stock"},
+
+    "where": {"category": "逻辑与条件", "priority": "P0", "arity": [3, 3], "window_arg": null, "grouping": "none"},
+    "greater": {"category": "逻辑与条件", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "less": {"category": "逻辑与条件", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "isnull": {"category": "逻辑与条件", "priority": "P0", "arity": [1, 1], "window_arg": null, "grouping": "none"},
+    "and": {"category": "逻辑与条件", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+    "or": {"category": "逻辑与条件", "priority": "P0", "arity": [2, 2], "window_arg": null, "grouping": "none"},
+
+    "group_rank": {"category": "分组与中性化", "priority": "P1", "arity": [2, 2], "window_arg": null, "grouping": "date_group"},
+    "industry_mean": {"category": "分组与中性化", "priority": "P1", "arity": [1, 2], "window_arg": null, "grouping": "date_group"},
+    "industry_median": {"category": "分组与中性化", "priority": "P1", "arity": [1, 2], "window_arg": null, "grouping": "date_group"},
+    "neutralize": {"category": "分组与中性化", "priority": "P1", "arity": [2, 3], "window_arg": null, "grouping": "date_group"},
+
+    "ttm": {"category": "财务与基本面", "priority": "P1", "arity": [1, 1], "window_arg": null, "grouping": "stock", "axis": "report_period"},
+    "yoy": {"category": "财务与基本面", "priority": "P1", "arity": [1, 1], "window_arg": null, "grouping": "stock", "axis": "report_period"},
+    "qoq": {"category": "财务与基本面", "priority": "P1", "arity": [1, 1], "window_arg": null, "grouping": "stock", "axis": "report_period"},
+    "pit_asof": {"category": "财务与基本面", "priority": "P1", "arity": [1, 2], "window_arg": null, "grouping": "stock", "axis": "report_period"},
+    "avg": {"category": "财务与基本面", "priority": "P1", "arity": [2, 2], "window_arg": 1, "grouping": "stock"},
+
+    "event_window": {"category": "事件与特殊", "priority": "P2", "arity": [2, 3], "window_arg": 1, "grouping": "stock", "axis": "event"},
+    "days_since": {"category": "事件与特殊", "priority": "P2", "arity": [1, 1], "window_arg": null, "grouping": "stock", "axis": "event"},
+    "decay_linear": {"category": "事件与特殊", "priority": "P2", "arity": [2, 2], "window_arg": 1, "grouping": "stock"}
+  }
+}

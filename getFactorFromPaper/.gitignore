@@ -1,0 +1,14 @@
+config.json
+.env*
+*.key
+*.pem
+*.sqlite*
+*.db
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+runs/
+inbox/
+factorFormat/*
+!factorFormat/metadata_header.csv

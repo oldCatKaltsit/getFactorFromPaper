@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "source": "因子算子库建设建议 & 跨平台适配方案",
+  "fields": {
+    "close": {"axis": "trading_day", "unit": "price_adj", "desc": "复权收盘价"},
+    "open": {"axis": "trading_day", "unit": "price_adj", "desc": "复权开盘价"},
+    "high": {"axis": "trading_day", "unit": "price_adj", "desc": "复权最高价"},
+    "low": {"axis": "trading_day", "unit": "price_adj", "desc": "复权最低价"},
+    "volume": {"axis": "trading_day", "unit": "shares", "desc": "成交量（股）"},
+    "amount": {"axis": "trading_day", "unit": "cny", "desc": "成交额（元）"},
+    "returns": {"axis": "trading_day", "unit": "decimal", "desc": "日简单收益率（小数）"},
+    "turn": {"axis": "trading_day", "unit": "decimal", "desc": "换手率（小数）"},
+    "vwap": {"axis": "trading_day", "unit": "price_adj", "desc": "成交量加权均价"},
+    "cap": {"axis": "trading_day", "unit": "cny", "desc": "总市值（元）"},
+    "float_shares": {"axis": "trading_day", "unit": "shares", "desc": "流通股本"},
+    "index_returns": {"axis": "trading_day", "unit": "decimal", "desc": "基准指数日收益率"},
+    "industry": {"axis": "trading_day", "unit": "category", "desc": "行业分类标签"},
+    "np_ttm": {"axis": "report_period", "unit": "cny", "desc": "归母净利润 TTM（PIT）"},
+    "np_q": {"axis": "report_period", "unit": "cny", "desc": "单季归母净利润（PIT）"},
+    "revenue": {"axis": "report_period", "unit": "cny", "desc": "营业收入（PIT）"},
+    "net_assets": {"axis": "report_period", "unit": "cny", "desc": "归母净资产（PIT）"},
+    "total_assets": {"axis": "report_period", "unit": "cny", "desc": "总资产（PIT）"},
+    "cfo": {"axis": "report_period", "unit": "cny", "desc": "经营活动现金流净额（PIT）"},
+    "eps": {"axis": "report_period", "unit": "cny", "desc": "每股收益（PIT）"},
+    "pe_ttm": {"axis": "trading_day", "unit": "ratio", "desc": "滚动市盈率"},
+    "pb": {"axis": "trading_day", "unit": "ratio", "desc": "市净率"},
+    "roe": {"axis": "report_period", "unit": "decimal", "desc": "净资产收益率（PIT）"},
+    "ep": {"axis": "trading_day", "unit": "ratio", "desc": "盈利收益率 E/P"},
+    "bm": {"axis": "trading_day", "unit": "ratio", "desc": "账面市值比 B/M"}
+  }
+}

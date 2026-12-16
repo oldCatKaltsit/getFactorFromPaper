@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "source": "agentmatrixlab.github.io (factor_enums_filter.png & factor_QAPI33_log_price_meta.csv)",
+  "csv_columns": [
+    "factor_id",
+    "name_cn",
+    "name_en",
+    "category",
+    "subcategory",
+    "data_source",
+    "frequency",
+    "coverage",
+    "history_start",
+    "definition",
+    "calc_logic",
+    "formula_expr",
+    "formula_latex",
+    "logic_notes",
+    "application",
+    "cautions",
+    "trust_tier",
+    "trust_evidence"
+  ],
+  "categories": [
+    "基础因子",
+    "技术因子",
+    "基本面因子",
+    "风险因子",
+    "情绪因子"
+  ],
+  "trust_tiers": {
+    "S": "真值对照通过",
+    "A": "九道验真通过",
+    "B": "真实数据已接入",
+    "C": "仅 mock 验证",
+    "D": "缺陷/淘汰"
+  },
+  "default_literature_trust_tier": "C",
+  "frequencies": [
+    "高频",
+    "日频",
+    "周频",
+    "月频",
+    "季频",
+    "事件驱动"
+  ],
+  "error_codes": [
+    "E_SYNTAX",
+    "E_UNKNOWN_OP",
+    "E_BAD_PARAM",
+    "E_MISSING_FIELD",
+    "E_LOOKAHEAD",
+    "E_AXIS",
+    "E_EVIDENCE",
+    "E_SCHEMA"
+  ]
+}

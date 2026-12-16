@@ -1,0 +1,51 @@
+{
+  "provider": {
+    "name": "deepseek-api",
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-flash",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "timeout_sec": 90,
+    "temperature": 0.1,
+    "max_tokens": 3072,
+    "response_format_json": true
+  },
+  "local_1214_preset": {
+    "name": "company-local-deepseek-1214",
+    "base_url": "http://YOUR_COMPANY_HOST:PORT/v1",
+    "model": "deepseek-v4.1-flash-1214",
+    "api_key_env": "LOCAL_DEEPSEEK_1214_KEY",
+    "pricing_rmb_per_1m": {
+      "input_miss": 0.0,
+      "input_hit": 0.0,
+      "output": 0.0
+    }
+  },
+  "pricing_rmb_per_1m": {
+    "input_miss": 2.0,
+    "input_hit": 0.2,
+    "output": 3.0
+  },
+  "concurrency": {
+    "max_workers": 50,
+    "requests_per_second": 25.0,
+    "max_retries": 3,
+    "retry_backoff_sec": 1.5,
+    "syntax_repair_retries": 1
+  },
+  "budget": {
+    "max_cost_rmb": 20.0,
+    "max_total_tokens": 12000000
+  },
+  "ingest": {
+    "arxiv_categories": ["q-fin.PM", "q-fin.ST", "q-fin.TR", "q-fin.CP"],
+    "arxiv_keywords": [
+      "cross-sectional stock return",
+      "alpha factor",
+      "equity factor",
+      "stock momentum reversal",
+      "asset pricing factor"
+    ],
+    "max_pages_per_doc": 6,
+    "max_chars_per_doc": 14000
+  }
+}

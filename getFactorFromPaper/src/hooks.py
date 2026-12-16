@@ -1,0 +1,372 @@
+"""Four deterministic post-processing Hooks (zero LLM tokens):
+
+Hook 1 (hook_verify_evidence): Verifies page quote existence & IC/ICIR table alignment.
+Hook 2 (hook_validate_dsl):    AST checks formula_expr against operator/field registries.
+Hook 3 (hook_export_outputs):  Enforces 18-col Factor DB CSV + cross-platform IR JSON + gaps.
+Hook 4 (hook_record_telemetry):Logs per-call tokens/latency/RMB cost & checks budget cap.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import REGISTRY_DIR
+from .db import StateStore, sha256_text
+from .dsl_checker import DSLChecker, DSLValidationResult
+from .parser import ParsedDocument, compact, is_automatic_pair
+
+SCHEMA_ENUMS: dict[str, Any] = json.loads(
+    (REGISTRY_DIR / "schema_enums.json").read_text(encoding="utf-8")
+)
+CSV_COLUMNS: list[str] = SCHEMA_ENUMS["csv_columns"]
+VALID_CATEGORIES: set[str] = set(SCHEMA_ENUMS["categories"])
+VALID_FREQUENCIES: set[str] = set(SCHEMA_ENUMS["frequencies"])
+
+
+@dataclass
+class EvidenceCheckResult:
+    verified: bool
+    quote_matched: bool
+    metric_matched: bool | None
+    notes: str
+
+
+def _slugify(text: str, max_len: int = 36) -> str:
+    s = re.sub(r"[^A-Za-z0-9]+", "_", (text or "").strip().lower()).strip("_")
+    return (s[:max_len].strip("_") or "factor")
+
+
+def build_factor_id(article: dict[str, Any], name_en: str, name_cn: str) -> str:
+    kind = (article.get("source_kind") or "lit").upper()
+    prefix_map = {"ARXIV": "ARXIV", "CATALOG": "LIT", "INBOX": "DOC", "WEB": "WEB"}
+    prefix = prefix_map.get(kind, "LIT")
+    short_art = re.sub(r"[^A-Za-z0-9]+", "", str(article.get("article_id", "")))[-10:] or "src"
+    slug = _slugify(name_en or name_cn)
+    return f"{prefix}_{short_art}:{slug}"
+
+
+# ---------------------------------------------------------------------------
+# Hook 1: Evidence Grounding & Metric Verification (reuses benchmark/flow.py)
+# ---------------------------------------------------------------------------
+def hook_verify_evidence(
+    candidate: dict[str, Any],
+    doc: ParsedDocument,
+) -> EvidenceCheckResult:
+    """Verify definition_quote and optional IC/ICIR metric against source document."""
+    def_quote = (candidate.get("definition_quote") or "").strip()
+    def_page = candidate.get("definition_page")
+    res_quote = (candidate.get("result_quote") or "").strip()
+    metric = (candidate.get("reported_metric") or "").strip()
+    metric_value = (candidate.get("reported_value") or "").strip()
+    factor_name = (candidate.get("name_en") or candidate.get("name_cn") or "").strip()
+
+    quote_matched = False
+    notes_parts: list[str] = []
+
+    if def_quote:
+        needle = compact(def_quote)
+        # Check exact cited page first, then scan all pages for robustness
+        if isinstance(def_page, int) and 1 <= def_page <= doc.page_count:
+            if needle in compact(doc.pages[def_page - 1]):
+                quote_matched = True
+                notes_parts.append(f"原文定义已核验(P{def_page})")
+        if not quote_matched and len(needle) >= 12:
+            for idx, pg in enumerate(doc.pages, 1):
+                if needle in compact(pg):
+                    quote_matched = True
+                    notes_parts.append(f"原文定义跨页匹配(P{idx})")
+                    break
+        if not quote_matched:
+            # Fuzzy fallback: check longest 24-char anchor substring so minor PDF linebreaks don't false-reject
+            anchor = needle[: min(len(needle), 28)]
+            if len(anchor) >= 16 and any(anchor in compact(pg) for pg in doc.pages):
+                quote_matched = True
+                notes_parts.append("原文定义锚点匹配")
+            else:
+                notes_parts.append("定义引文未在原文精确命中")
+    else:
+        notes_parts.append("模型未返回原文定义引文")
+
+    metric_matched: bool | None = None
+    if metric and metric_value:
+        if res_quote:
+            metric_matched = is_automatic_pair(res_quote, metric, metric_value, factor_name=None)
+            if not metric_matched and factor_name:
+                metric_matched = is_automatic_pair(res_quote, metric, metric_value, factor_name=factor_name)
+            notes_parts.append(
+                f"指标核验通过({metric}={metric_value})"
+                if metric_matched
+                else f"指标未通过自动门禁({metric}={metric_value})"
+            )
+        else:
+            metric_matched = False
+            notes_parts.append("有指标数值但缺原文结果引文")
+
+    verified = quote_matched and (metric_matched is not False)
+    return EvidenceCheckResult(
+        verified=verified,
+        quote_matched=quote_matched,
+        metric_matched=metric_matched,
+        notes="; ".join(notes_parts),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hook 2: DSL AST Validation & Operator Gap Generation
+# ---------------------------------------------------------------------------
+def hook_validate_dsl(
+    checker: DSLChecker,
+    candidate: dict[str, Any],
+) -> DSLValidationResult:
+    expr = (candidate.get("formula_expr") or "").strip()
+    axis = (candidate.get("axis") or "trading_day").strip()
+    return checker.validate(expr, declared_axis=axis)
+
+
+# ---------------------------------------------------------------------------
+# Hook 3: 18-Column Company Schema Normalization, Persistence & Export
+# ---------------------------------------------------------------------------
+def normalize_to_company_meta(
+    candidate: dict[str, Any],
+    article: dict[str, Any],
+    dsl: DSLValidationResult,
+    ev: EvidenceCheckResult,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """Validate and map candidate -> (18-col meta dict, cross-platform IR dict, error_reason)."""
+    name_cn = (candidate.get("name_cn") or "").strip()
+    name_en = (candidate.get("name_en") or "").strip()
+    if not name_cn and not name_en:
+        return None, None, "缺少因子中英文名称"
+    name_cn = name_cn or name_en
+    name_en = name_en or name_cn
+
+    category = (candidate.get("category") or "").strip()
+    if category not in VALID_CATEGORIES:
+        # Safe normalization for common aliases
+        alias = {
+            "量价因子": "技术因子",
+            "动量因子": "技术因子",
+            "反转因子": "技术因子",
+            "财务因子": "基本面因子",
+            "波动率因子": "风险因子",
+            "流动性因子": "技术因子",
+            "风格因子": "风险因子",
+            "文本情绪": "情绪因子",
+        }
+        category = alias.get(category, "")
+        if category not in VALID_CATEGORIES:
+            return None, None, f"category '{candidate.get('category')}' 不在官方 5 大类枚举中"
+
+    subcategory = (candidate.get("subcategory") or "未分类").strip()
+    frequency = (candidate.get("frequency") or "月频").strip()
+    if frequency not in VALID_FREQUENCIES:
+        freq_alias = {"day": "日频", "daily": "日频", "week": "周频", "weekly": "周频",
+                      "month": "月频", "monthly": "月频", "quarter": "季频", "quarterly": "季频",
+                      "event": "事件驱动", "intraday": "高频", "high": "高频"}
+        frequency = freq_alias.get(frequency.lower(), "月频")
+
+    definition = (candidate.get("definition") or "").strip()
+    calc_logic = (candidate.get("calc_logic") or "").strip()
+    if not definition or not calc_logic:
+        return None, None, "缺少 definition 或 calc_logic"
+
+    factor_id = build_factor_id(article, name_en, name_cn)
+    page_ref = f"P{candidate.get('definition_page')}" if candidate.get("definition_page") else "P?"
+    quote_preview = (candidate.get("definition_quote") or "")[:160].replace("\n", " ")
+    evidence_parts = [
+        f"literature: {article.get('title', '')}",
+        f"work_id={article.get('work_id', '')}",
+        f"url={article.get('url', '')}",
+        f"ref={page_ref}",
+        f"check={ev.notes}",
+    ]
+    if quote_preview:
+        evidence_parts.append(f"quote=\"{quote_preview}\"")
+
+    meta: dict[str, Any] = {
+        "factor_id": factor_id,
+        "name_cn": name_cn,
+        "name_en": name_en,
+        "category": category,
+        "subcategory": subcategory,
+        "data_source": (candidate.get("data_source") or "公开文献定义（待映射至 Quant API）").strip(),
+        "frequency": frequency,
+        "coverage": (candidate.get("coverage") or "原文样本市场（待映射全A）").strip(),
+        "history_start": (candidate.get("history_start") or "").strip(),
+        "definition": definition,
+        "calc_logic": calc_logic,
+        "formula_expr": dsl.canonical_expr,
+        "formula_latex": (candidate.get("formula_latex") or "").strip(),
+        "logic_notes": (candidate.get("logic_notes") or "").strip(),
+        "application": (candidate.get("application") or "横截面选股 / 多因子研究候选").strip(),
+        "cautions": (candidate.get("cautions") or "仅文献抽取(C级)，入产前需完成复权、停牌与PIT口径核验及真实面板验真。").strip(),
+        "trust_tier": SCHEMA_ENUMS["default_literature_trust_tier"],  # Always "C"
+        "trust_evidence": " | ".join(p for p in evidence_parts if p),
+    }
+
+    # Cross-platform IR matching 因子自动化与跨平台适配架构方案.pdf Section 3
+    ir: dict[str, Any] = {
+        "factor_id": factor_id,
+        "formula": definition,
+        "calc_expr": dsl.canonical_expr,
+        "raw_expr": (candidate.get("formula_expr") or "").strip(),
+        "dialect": "standard",
+        "schema_version": "1.0",
+        "definition_version": "1.0",
+        "inputs": {
+            fld: {"source": "pending_binding", "axis": dsl.inferred_axis}
+            for fld in dsl.fields_used
+        },
+        "operators": dsl.operators_used,
+        "axis": "report_period" if dsl.inferred_axis == "report_period" else "exchange_session",
+        "group_by": "code",
+        "order_by": "date",
+        "include_today": True,
+        "params": dsl.window_params,
+        "missing": "strict",
+        "source_article": {
+            "article_id": article.get("article_id"),
+            "work_id": article.get("work_id"),
+            "title": article.get("title"),
+            "url": article.get("url"),
+            "definition_page": candidate.get("definition_page"),
+            "evidence_verified": ev.verified,
+        },
+    }
+    return meta, ir, ""
+
+
+def hook_export_outputs(store: StateStore, output_dir: Path) -> dict[str, Path]:
+    """Export all canonical artifacts from SQLite into output_dir."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    factors = store.list_all_factors()
+    blocked = store.list_all_blocked()
+    gaps = store.list_all_operator_gaps()
+
+    # 1. Company 18-column Factor DB CSV (UTF-8 with BOM for Excel compatibility)
+    csv_path = output_dir / "factors_meta.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        for row in factors:
+            meta = json.loads(row["meta_json"])
+            writer.writerow({col: meta.get(col, "") for col in CSV_COLUMNS})
+
+    # 2. Cross-platform standard IR JSONL
+    ir_path = output_dir / "factors_ir.jsonl"
+    with ir_path.open("w", encoding="utf-8") as f:
+        for row in factors:
+            f.write(row["ir_json"] + "\n")
+
+    # 3. Blocked records JSONL ("every input has an outcome, not just successes")
+    blocked_path = output_dir / "blocked_records.jsonl"
+    with blocked_path.open("w", encoding="utf-8") as f:
+        for row in blocked:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    # 4. Aggregated Operator Gap Requests (Section 8 of 因子库.pdf)
+    gaps_path = output_dir / "operator_gaps.jsonl"
+    grouped: dict[str, dict[str, Any]] = {}
+    for g in gaps:
+        name = g["operator_name"]
+        entry = grouped.setdefault(
+            name,
+            {
+                "operator_name": name,
+                "suggested_signature": g["suggested_signature"],
+                "hit_count": 0,
+                "required_fields": set(),
+                "affected_factors": [],
+                "source_examples": [],
+            },
+        )
+        entry["hit_count"] += 1
+        if g["required_fields"]:
+            entry["required_fields"].update(x for x in g["required_fields"].split(",") if x)
+        entry["affected_factors"].append(g["factor_name"] or g["formula_expr"])
+        if len(entry["source_examples"]) < 5:
+            entry["source_examples"].append(
+                {
+                    "work_id": g["work_id"],
+                    "page_ref": g["page_ref"],
+                    "formula_expr": g["formula_expr"],
+                }
+            )
+    with gaps_path.open("w", encoding="utf-8") as f:
+        for entry in sorted(grouped.values(), key=lambda x: -x["hit_count"]):
+            out_row = dict(entry)
+            out_row["required_fields"] = sorted(entry["required_fields"])
+            out_row["affected_factors"] = sorted(set(entry["affected_factors"]))
+            f.write(json.dumps(out_row, ensure_ascii=False) + "\n")
+
+    return {
+        "factors_meta_csv": csv_path,
+        "factors_ir_jsonl": ir_path,
+        "blocked_records_jsonl": blocked_path,
+        "operator_gaps_jsonl": gaps_path,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Hook 4: AI Usage & Cost Telemetry + Budget Circuit Breaker
+# ---------------------------------------------------------------------------
+def compute_cost_rmb(
+    prompt_tokens: int,
+    cached_tokens: int,
+    completion_tokens: int,
+    pricing: dict[str, float],
+) -> float:
+    miss_tokens = max(0, prompt_tokens - cached_tokens)
+    return (
+        miss_tokens * float(pricing.get("input_miss", 2.0)) / 1_000_000.0
+        + cached_tokens * float(pricing.get("input_hit", 0.2)) / 1_000_000.0
+        + completion_tokens * float(pricing.get("output", 3.0)) / 1_000_000.0
+    )
+
+
+def hook_record_telemetry(
+    store: StateStore,
+    *,
+    run_id: str,
+    worker_id: str,
+    article_id: str,
+    stage: str,
+    model: str,
+    prompt_tokens: int,
+    cached_tokens: int,
+    completion_tokens: int,
+    latency_ms: float,
+    status: str,
+    pricing: dict[str, float],
+    budget: dict[str, float],
+    error_msg: str = "",
+) -> tuple[float, bool]:
+    """Record one LLM call and return (cost_rmb, budget_tripped)."""
+    cost = compute_cost_rmb(prompt_tokens, cached_tokens, completion_tokens, pricing)
+    store.record_telemetry(
+        run_id=run_id,
+        worker_id=worker_id,
+        article_id=article_id,
+        stage=stage,
+        model=model,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        cost_rmb=cost,
+        latency_ms=latency_ms,
+        status=status,
+        error_msg=error_msg,
+    )
+    total_tokens, total_cost = store.get_total_spend()
+    max_cost = float(budget.get("max_cost_rmb", 20.0))
+    max_tokens = int(budget.get("max_total_tokens", 12_000_000))
+    tripped = (max_cost > 0 and total_cost >= max_cost) or (max_tokens > 0 and total_tokens >= max_tokens)
+    return cost, tripped
+
+
+def canonical_factor_hash(canonical_expr: str, frequency: str) -> str:
+    return sha256_text(f"{canonical_expr}||{frequency}")

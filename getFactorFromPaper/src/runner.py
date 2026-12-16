@@ -1,0 +1,584 @@
+"""50-way concurrent orchestrator, 7x24 daemon runner, and CLI entrypoint."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import PACKAGE_ROOT, PROMPTS_DIR
+from .db import StateStore
+from .dsl_checker import DSLChecker
+from .hooks import (
+    canonical_factor_hash,
+    hook_export_outputs,
+    hook_record_telemetry,
+    hook_validate_dsl,
+    hook_verify_evidence,
+    normalize_to_company_meta,
+)
+from .ingest import ingest_arxiv, ingest_catalog_seeds, ingest_inbox
+from .llm_client import MockLLMClient, OpenAICompatClient, parse_json_payload
+from .parser import parse_document, select_high_signal_pages
+
+
+def load_config(config_path: Path | None) -> dict[str, Any]:
+    path = config_path or (PACKAGE_ROOT / "config.json")
+    if not path.is_file():
+        path = PACKAGE_ROOT / "config.example.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_system_prompt(prompt_path: Path | None = None) -> str:
+    p = prompt_path or (PROMPTS_DIR / "extract_factor_v1.md")
+    return p.read_text(encoding="utf-8")
+
+
+def build_user_prompt(article: dict[str, Any], selected_pages: list[int], sliced_text: str) -> str:
+    return (
+        f"文章标题: {article.get('title', '')}\n"
+        f"Work ID: {article.get('work_id', '')}\n"
+        f"作者: {article.get('authors', '')}\n"
+        f"机构: {article.get('institution', '')}\n"
+        f"发表日期: {article.get('published', '')}\n"
+        f"URL: {article.get('url', '')}\n"
+        f"本次精选高价值页码: {selected_pages}\n\n"
+        f"=== 文献高价值原文片段 ===\n{sliced_text}"
+    )
+
+
+class FactorMiningRunner:
+    """Coordinates 50 stateless concurrent extractor workers + 4 deterministic Hooks."""
+
+    def __init__(
+        self,
+        *,
+        store: StateStore,
+        config: dict[str, Any],
+        client: OpenAICompatClient | MockLLMClient,
+        cache_dir: Path,
+        output_dir: Path,
+        max_workers: int | None = None,
+        prompt_path: Path | None = None,
+    ) -> None:
+        self.store = store
+        self.config = config
+        self.client = client
+        self.cache_dir = cache_dir
+        self.output_dir = output_dir
+        self.max_workers = max_workers or int(config.get("concurrency", {}).get("max_workers", 50))
+        self.system_prompt = load_system_prompt(prompt_path)
+        self.checker = DSLChecker()
+        self.pricing = config.get("pricing_rmb_per_1m", {"input_miss": 2.0, "input_hit": 0.2, "output": 3.0})
+        self.budget = config.get("budget", {"max_cost_rmb": 20.0, "max_total_tokens": 12_000_000})
+        self.syntax_repair_retries = int(config.get("concurrency", {}).get("syntax_repair_retries", 1))
+        self.max_pages = int(config.get("ingest", {}).get("max_pages_per_doc", 6))
+        self.max_chars = int(config.get("ingest", {}).get("max_chars_per_doc", 14000))
+
+        self._stop_event = threading.Event()
+        self._stats_lock = threading.Lock()
+        self._budget_tripped = False
+
+    def _process_one(self, article: dict[str, Any], worker_id: str, run_id: str) -> dict[str, Any]:
+        if self._stop_event.is_set():
+            return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+        article_id = article["article_id"]
+        work_id = article["work_id"]
+        local_path = article.get("local_path") or ""
+        if not local_path or not Path(local_path).is_file():
+            self.store.update_article_status(article_id, "FAILED", error_msg="本地文件不存在", inc_retry=True)
+            return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+        try:
+            doc = parse_document(local_path, cache_dir=self.cache_dir)
+        except Exception as e:
+            self.store.update_article_status(article_id, "FAILED", error_msg=f"解析失败: {e}", inc_retry=True)
+            return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+        if doc.ocr_needed:
+            self.store.update_article_status(
+                article_id, "OCR_NEEDED", sha256=doc.sha256, page_count=doc.page_count, error_msg="无可用文本层，待OCR"
+            )
+            self.store.record_blocked(
+                article_id=article_id,
+                work_id=work_id,
+                factor_name="",
+                error_code="E_OCR_NEEDED",
+                reason="PDF 无文本层，跳过大模型调用以节省 Token",
+                raw_expr="",
+                payload={"local_path": local_path, "pages": doc.page_count},
+            )
+            return {"status": "ocr_needed", "accepted": 0, "blocked": 1, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+        selected_pages, sliced_text = select_high_signal_pages(
+            doc, max_pages=self.max_pages, max_chars=self.max_chars
+        )
+        user_prompt = build_user_prompt(article, selected_pages, sliced_text)
+
+        # Call LLM (Variable Intelligence layer)
+        resp = self.client.chat(self.system_prompt, user_prompt)
+        cost, tripped = hook_record_telemetry(
+            self.store,
+            run_id=run_id,
+            worker_id=worker_id,
+            article_id=article_id,
+            stage="extract",
+            model=resp.model,
+            prompt_tokens=resp.prompt_tokens,
+            cached_tokens=resp.cached_tokens,
+            completion_tokens=resp.completion_tokens,
+            latency_ms=resp.latency_ms,
+            status=resp.status,
+            pricing=self.pricing,
+            budget=self.budget,
+            error_msg=resp.error_msg,
+        )
+        tokens_used = resp.prompt_tokens + resp.completion_tokens
+        cost_used = cost
+        if tripped:
+            with self._stats_lock:
+                self._budget_tripped = True
+            self._stop_event.set()
+
+        if resp.status != "ok":
+            self.store.update_article_status(
+                article_id, "FAILED", sha256=doc.sha256, page_count=doc.page_count,
+                error_msg=resp.error_msg, inc_retry=True,
+            )
+            return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": tokens_used, "cost": cost_used}
+
+        try:
+            parsed = parse_json_payload(resp.content)
+        except Exception as e:
+            self.store.update_article_status(
+                article_id, "FAILED", sha256=doc.sha256, page_count=doc.page_count,
+                error_msg=f"JSON 解析失败: {e}", inc_retry=True,
+            )
+            return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": tokens_used, "cost": cost_used}
+
+        accepted = 0
+        blocked = 0
+        gaps = 0
+
+        # Record model-reported non-closed-form / incomplete blocked candidates
+        for bc in parsed.get("blocked_candidates") or []:
+            if not isinstance(bc, dict):
+                continue
+            self.store.record_blocked(
+                article_id=article_id,
+                work_id=work_id,
+                factor_name=str(bc.get("factor_name", "")),
+                error_code=str(bc.get("error_code", "E_BAD_PARAM")),
+                reason=str(bc.get("reason", "模型标记为无法闭式构造")),
+                raw_expr="",
+                payload=bc,
+            )
+            blocked += 1
+
+        # Deterministic Hook 1 -> Hook 2 -> bounded repair -> Hook 3
+        for cand in parsed.get("factors") or []:
+            if not isinstance(cand, dict):
+                continue
+            ev = hook_verify_evidence(cand, doc)
+            dsl = hook_validate_dsl(self.checker, cand)
+
+            # Bounded 1-shot syntax repair ONLY for E_SYNTAX (never bypass E_UNKNOWN_OP or E_LOOKAHEAD!)
+            if (not dsl.ok) and dsl.error_code == "E_SYNTAX" and self.syntax_repair_retries > 0 and not self._stop_event.is_set():
+                repair_prompt = (
+                    f"你刚才提取的因子 `{cand.get('name_en') or cand.get('name_cn')}` 的表达式 `{cand.get('formula_expr')}` "
+                    f"未通过静态语法校验，错误原因：{dsl.reason}。\n"
+                    f"请仅修正语法错误（禁止使用 Python 语法或编造算子），返回严格 JSON: {{\"formula_expr\": \"...\"}}。"
+                )
+                r_resp = self.client.chat(self.system_prompt, repair_prompt)
+                r_cost, r_tripped = hook_record_telemetry(
+                    self.store,
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    article_id=article_id,
+                    stage="repair",
+                    model=r_resp.model,
+                    prompt_tokens=r_resp.prompt_tokens,
+                    cached_tokens=r_resp.cached_tokens,
+                    completion_tokens=r_resp.completion_tokens,
+                    latency_ms=r_resp.latency_ms,
+                    status=r_resp.status,
+                    pricing=self.pricing,
+                    budget=self.budget,
+                    error_msg=r_resp.error_msg,
+                )
+                tokens_used += r_resp.prompt_tokens + r_resp.completion_tokens
+                cost_used += r_cost
+                if r_tripped:
+                    with self._stats_lock:
+                        self._budget_tripped = True
+                    self._stop_event.set()
+                if r_resp.status == "ok":
+                    try:
+                        fixed = parse_json_payload(r_resp.content)
+                        if fixed.get("formula_expr"):
+                            cand["formula_expr"] = str(fixed["formula_expr"])
+                            dsl = hook_validate_dsl(self.checker, cand)
+                    except Exception:
+                        pass
+
+            if not dsl.ok:
+                # Emit automatic Operator Gap Request on E_UNKNOWN_OP
+                if dsl.error_code == "E_UNKNOWN_OP":
+                    for uop in dsl.unknown_operators:
+                        self.store.record_operator_gap(
+                            operator_name=uop["operator_name"],
+                            suggested_signature=uop["suggested_signature"],
+                            article_id=article_id,
+                            work_id=work_id,
+                            factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                            formula_expr=str(cand.get("formula_expr", "")),
+                            page_ref=f"P{cand.get('definition_page', '?')}",
+                            required_fields=uop.get("required_fields", []),
+                            notes=dsl.reason,
+                        )
+                        gaps += 1
+                self.store.record_blocked(
+                    article_id=article_id,
+                    work_id=work_id,
+                    factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                    error_code=dsl.error_code,
+                    reason=dsl.reason,
+                    raw_expr=str(cand.get("formula_expr", "")),
+                    payload=cand,
+                )
+                blocked += 1
+                continue
+
+            meta, ir, schema_err = normalize_to_company_meta(cand, article, dsl, ev)
+            if schema_err or meta is None or ir is None:
+                self.store.record_blocked(
+                    article_id=article_id,
+                    work_id=work_id,
+                    factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                    error_code="E_SCHEMA",
+                    reason=schema_err,
+                    raw_expr=dsl.canonical_expr,
+                    payload=cand,
+                )
+                blocked += 1
+                continue
+
+            c_hash = canonical_factor_hash(meta["formula_expr"], meta["frequency"])
+            inserted = self.store.insert_factor(
+                factor_id=meta["factor_id"],
+                canonical_hash=c_hash,
+                article_id=article_id,
+                work_id=work_id,
+                meta=meta,
+                ir=ir,
+                evidence_verified=ev.verified,
+            )
+            if inserted:
+                accepted += 1
+
+        self.store.update_article_status(
+            article_id, "DONE", sha256=doc.sha256, page_count=doc.page_count
+        )
+        return {"status": "done", "accepted": accepted, "blocked": blocked, "gaps": gaps, "tokens": tokens_used, "cost": cost_used}
+
+    def run_batch(
+        self,
+        *,
+        limit: int = 100,
+        include_failed: bool = False,
+        mode: str = "batch",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        articles = self.store.fetch_pending_articles(limit=limit, include_failed=include_failed)
+        run_id = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{mode}_w{self.max_workers}"
+        provider_name = "mock" if isinstance(self.client, MockLLMClient) else self.config.get("provider", {}).get("name", "deepseek-api")
+        self.store.start_run(run_id, mode, provider_name, self.client.model, self.max_workers, notes=notes)
+
+        t0 = time.perf_counter()
+        stats = {
+            "run_id": run_id,
+            "max_workers": self.max_workers,
+            "articles_attempted": len(articles),
+            "articles_done": 0,
+            "factors_accepted": 0,
+            "records_blocked": 0,
+            "operator_gaps_found": 0,
+            "total_tokens": 0,
+            "total_cost_rmb": 0.0,
+            "budget_tripped": False,
+        }
+
+        if articles:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                future_map = {
+                    pool.submit(self._process_one, art, f"agent-{(i % self.max_workers) + 1:02d}", run_id): art
+                    for i, art in enumerate(articles)
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    res = fut.result()
+                    if res["status"] == "done":
+                        stats["articles_done"] += 1
+                    stats["factors_accepted"] += res["accepted"]
+                    stats["records_blocked"] += res["blocked"]
+                    stats["operator_gaps_found"] += res["gaps"]
+                    stats["total_tokens"] += res["tokens"]
+                    stats["total_cost_rmb"] += res["cost"]
+
+        stats["wall_seconds"] = round(time.perf_counter() - t0, 3)
+        stats["budget_tripped"] = self._budget_tripped
+        self.store.finish_run(run_id, stats)
+
+        # Hook 3: Export standardized files after every batch
+        exported = hook_export_outputs(self.store, self.output_dir)
+        stats["exported"] = {k: str(v) for k, v in exported.items()}
+        return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="agentParaSearch 50-way factor mining CLI")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--db", type=Path, default=PACKAGE_ROOT / "runs" / "state.sqlite")
+    parser.add_argument("--cache", type=Path, default=PACKAGE_ROOT / "runs" / ".cache")
+    parser.add_argument("--output", type=Path, default=PACKAGE_ROOT / "runs" / "outputs")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ing = sub.add_parser("ingest", help="Ingest articles from arXiv, catalog, and/or inbox")
+    p_ing.add_argument("--arxiv", type=int, default=0, help="Number of arXiv q-fin papers to fetch")
+    p_ing.add_argument("--no-pdf", action="store_true", help="Fetch arXiv abstracts only (fast dry-run)")
+    p_ing.add_argument("--catalog", action="store_true", help="Import literature_catalog.json seeds")
+    p_ing.add_argument("--inbox", type=Path, default=PACKAGE_ROOT / "inbox")
+
+    p_run = sub.add_parser("run", help="Run concurrent factor extraction batch or 7x24 daemon")
+    p_run.add_argument("--workers", type=int, default=None, help="Override max concurrent agents (default 50)")
+    p_run.add_argument("--limit", type=int, default=100, help="Max articles per batch")
+    p_run.add_argument("--max-cost-rmb", type=float, default=None, help="Override budget circuit-breaker (RMB)")
+    p_run.add_argument("--preset", type=str, default=None, help="Config preset e.g. local_1214_preset")
+    p_run.add_argument("--mock", action="store_true", help="Use offline MockLLMClient (0 API cost)")
+    p_run.add_argument("--retry-failed", action="store_true")
+    p_run.add_argument("--daemon", action="store_true", help="Run 7x24 continuous loop")
+    p_run.add_argument("--interval", type=int, default=1800, help="Daemon poll interval in seconds")
+    p_run.add_argument("--max-cycles", type=int, default=0, help="Stop daemon after N cycles (0=infinite)")
+
+    p_exp = sub.add_parser("export", help="Export CSV, IR JSONL, blocked records, gaps, and reports")
+    p_exp.add_argument("--with-report", action="store_true")
+
+    p_prep = sub.add_parser("prepare", help="DSH-native Mode A: slice pending docs into chunks/ for DSH subagents (0 API key)")
+    p_prep.add_argument("--limit", type=int, default=60)
+    p_prep.add_argument("--chunks-dir", type=Path, default=PACKAGE_ROOT / "runs" / "chunks")
+
+    p_com = sub.add_parser("commit", help="DSH-native Mode A: run deterministic Hooks on JSON files produced by DSH subagents")
+    p_com.add_argument("--extracted-dir", type=Path, default=PACKAGE_ROOT / "runs" / "extracted")
+    p_com.add_argument("--with-report", action="store_true")
+
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    with StateStore(args.db) as store:
+        return _dispatch_cli(args, config, store)
+
+
+def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: StateStore) -> int:
+
+    if args.cmd == "ingest":
+        summary: dict[str, Any] = {}
+        dl_dir = PACKAGE_ROOT / "runs" / "downloads"
+        if args.catalog:
+            cat_path = PACKAGE_ROOT.parent / "factor-flow-benchmark" / "datasets" / "literature_catalog.json"
+            summary["catalog"] = ingest_catalog_seeds(store, cat_path, dl_dir / "catalog", try_download_pdf=not args.no_pdf)
+        if args.arxiv > 0:
+            ing_cfg = config.get("ingest", {})
+            summary["arxiv"] = ingest_arxiv(
+                store,
+                dl_dir / "arxiv",
+                categories=ing_cfg.get("arxiv_categories", ["q-fin.PM", "q-fin.ST"]),
+                keywords=ing_cfg.get("arxiv_keywords", ["alpha factor", "stock return"]),
+                max_results=args.arxiv,
+                download_pdf=not args.no_pdf,
+            )
+        summary["inbox"] = ingest_inbox(store, args.inbox)
+        summary["queue_status"] = store.article_status_counts()
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "run":
+        if args.max_cost_rmb is not None:
+            config.setdefault("budget", {})["max_cost_rmb"] = args.max_cost_rmb
+        if args.preset and args.preset in config and "pricing_rmb_per_1m" in config[args.preset]:
+            config["pricing_rmb_per_1m"] = config[args.preset]["pricing_rmb_per_1m"]
+
+        client: OpenAICompatClient | MockLLMClient
+        if args.mock:
+            client = MockLLMClient()
+        else:
+            client = OpenAICompatClient.from_config(config, use_preset=args.preset)
+
+        runner = FactorMiningRunner(
+            store=store,
+            config=config,
+            client=client,
+            cache_dir=args.cache,
+            output_dir=args.output,
+            max_workers=args.workers,
+        )
+
+        if not args.daemon:
+            res = runner.run_batch(
+                limit=args.limit,
+                include_failed=args.retry_failed,
+                mode="mock" if args.mock else "batch",
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        # 7x24 daemon loop
+        cycle = 0
+        while True:
+            cycle += 1
+            ingest_inbox(store, PACKAGE_ROOT / "inbox")
+            res = runner.run_batch(limit=args.limit, include_failed=args.retry_failed, mode="daemon", notes=f"cycle={cycle}")
+            print(json.dumps({"cycle": cycle, **res}, ensure_ascii=False), flush=True)
+            if res.get("budget_tripped"):
+                print("[CIRCUIT BREAKER] Budget cap reached. Daemon stopped safely.", file=sys.stderr)
+                break
+            if args.max_cycles > 0 and cycle >= args.max_cycles:
+                break
+            time.sleep(args.interval)
+        return 0
+
+    if args.cmd == "export":
+        exported = hook_export_outputs(store, args.output)
+        out = {k: str(v) for k, v in exported.items()}
+        if args.with_report:
+            from .report_gen import generate_all_reports
+
+            out.update({k: str(v) for k, v in generate_all_reports(store, args.output).items()})
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "prepare":
+        ing_cfg = config.get("ingest", {})
+        max_pages = int(ing_cfg.get("max_pages_per_doc", 6))
+        max_chars = int(ing_cfg.get("max_chars_per_doc", 14000))
+        args.chunks_dir.mkdir(parents=True, exist_ok=True)
+        articles = store.fetch_pending_articles(limit=args.limit)
+        manifest: list[dict[str, Any]] = []
+        ocr_skipped = 0
+        for art in articles:
+            lp = art.get("local_path") or ""
+            if not lp or not Path(lp).is_file():
+                continue
+            doc = parse_document(lp, cache_dir=args.cache)
+            if doc.ocr_needed:
+                store.update_article_status(art["article_id"], "OCR_NEEDED", sha256=doc.sha256, page_count=doc.page_count, error_msg="无可用文本层，待OCR")
+                ocr_skipped += 1
+                continue
+            pgs, sliced = select_high_signal_pages(doc, max_pages=max_pages, max_chars=max_chars)
+            chunk_path = args.chunks_dir / f"{art['article_id']}.md"
+            chunk_path.write_text(build_user_prompt(art, pgs, sliced), encoding="utf-8")
+            manifest.append({"article_id": art["article_id"], "work_id": art["work_id"], "chunk_file": str(chunk_path), "pages": pgs})
+        manifest_path = args.chunks_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps({"prepared": len(manifest), "ocr_skipped": ocr_skipped, "manifest": str(manifest_path)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "commit":
+        checker = DSLChecker()
+        extracted_dir: Path = args.extracted_dir
+        extracted_dir.mkdir(parents=True, exist_ok=True)
+        articles_by_id = {a["article_id"]: a for a in store.fetch_pending_articles(limit=10000, include_failed=True)}
+        accepted = 0
+        blocked = 0
+        gaps = 0
+        committed_docs = 0
+        for jf in sorted(extracted_dir.glob("*.json")):
+            aid = jf.stem
+            art = articles_by_id.get(aid)
+            if not art or not art.get("local_path") or not Path(art["local_path"]).is_file():
+                continue
+            doc = parse_document(art["local_path"], cache_dir=args.cache)
+            try:
+                parsed = parse_json_payload(jf.read_text(encoding="utf-8"))
+            except Exception as e:
+                store.update_article_status(aid, "FAILED", error_msg=f"JSON 解析失败: {e}", inc_retry=True)
+                continue
+            for bc in parsed.get("blocked_candidates") or []:
+                if isinstance(bc, dict):
+                    store.record_blocked(
+                        article_id=aid, work_id=art["work_id"],
+                        factor_name=str(bc.get("factor_name", "")),
+                        error_code=str(bc.get("error_code", "E_BAD_PARAM")),
+                        reason=str(bc.get("reason", "")), raw_expr="", payload=bc,
+                    )
+                    blocked += 1
+            for cand in parsed.get("factors") or []:
+                if not isinstance(cand, dict):
+                    continue
+                ev = hook_verify_evidence(cand, doc)
+                dsl = hook_validate_dsl(checker, cand)
+                if not dsl.ok:
+                    if dsl.error_code == "E_UNKNOWN_OP":
+                        for uop in dsl.unknown_operators:
+                            store.record_operator_gap(
+                                operator_name=uop["operator_name"],
+                                suggested_signature=uop["suggested_signature"],
+                                article_id=aid, work_id=art["work_id"],
+                                factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                                formula_expr=str(cand.get("formula_expr", "")),
+                                page_ref=f"P{cand.get('definition_page', '?')}",
+                                required_fields=uop.get("required_fields", []),
+                                notes=dsl.reason,
+                            )
+                            gaps += 1
+                    store.record_blocked(
+                        article_id=aid, work_id=art["work_id"],
+                        factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                        error_code=dsl.error_code, reason=dsl.reason,
+                        raw_expr=str(cand.get("formula_expr", "")), payload=cand,
+                    )
+                    blocked += 1
+                    continue
+                meta, ir, schema_err = normalize_to_company_meta(cand, art, dsl, ev)
+                if schema_err or meta is None or ir is None:
+                    store.record_blocked(
+                        article_id=aid, work_id=art["work_id"],
+                        factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                        error_code="E_SCHEMA", reason=schema_err,
+                        raw_expr=dsl.canonical_expr, payload=cand,
+                    )
+                    blocked += 1
+                    continue
+                c_hash = canonical_factor_hash(meta["formula_expr"], meta["frequency"])
+                if store.insert_factor(
+                    factor_id=meta["factor_id"], canonical_hash=c_hash,
+                    article_id=aid, work_id=art["work_id"],
+                    meta=meta, ir=ir, evidence_verified=ev.verified,
+                ):
+                    accepted += 1
+            store.update_article_status(aid, "DONE", sha256=doc.sha256, page_count=doc.page_count)
+            committed_docs += 1
+
+        exported = hook_export_outputs(store, args.output)
+        res = {
+            "committed_docs": committed_docs,
+            "factors_accepted": accepted,
+            "records_blocked": blocked,
+            "operator_gaps_found": gaps,
+            "exported": {k: str(v) for k, v in exported.items()},
+        }
+        if args.with_report:
+            from .report_gen import generate_all_reports
+
+            res["reports"] = {k: str(v) for k, v in generate_all_reports(store, args.output).items()}
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
