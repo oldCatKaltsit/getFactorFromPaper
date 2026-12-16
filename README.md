@@ -7,7 +7,6 @@
 在仓库根目录打开 PowerShell，使用 Python 3.10 或更高版本。
 
 ```powershell
-Set-Location getFactorFromPaper
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

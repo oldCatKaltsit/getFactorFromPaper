@@ -10,10 +10,7 @@ A pure-agent reproducible skill separating **constants (deterministic Python cod
 
 ## Workspace Root
 
-All scripts live under:
-`.\getFactorFromPaper`
-
-Run commands from that directory (`Set-Location .\getFactorFromPaper`).
+Run all commands from the repository root, where `src/` and `config.example.json` are located.
 
 ## Pre-Flight Checklist (Pure Agent Must Verify First)
 
@@ -87,4 +84,4 @@ Verify all 6 files exist under `runs/outputs/`:
 
 - Never fabricate formulas, windows, page numbers, or IC values.
 - Never allow the LLM to bypass `E_UNKNOWN_OP`, `E_LOOKAHEAD`, or `E_AXIS` failures.
-- Never modify `factor-flow/` or `factor-flow-benchmark/` during runs; all outputs stay isolated under `getFactorFromPaper/runs/`.
+- Never modify `factor-flow/` or `factor-flow-benchmark/` during runs; all outputs stay isolated under `runs/`.
