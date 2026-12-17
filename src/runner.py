@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import itertools
 import json
+import os
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import PACKAGE_ROOT, PROMPTS_DIR
+from .activity import AgentActivityTracker
 from .db import StateStore
 from .dsl_checker import DSLChecker
 from .hooks import (
@@ -100,9 +104,81 @@ class FactorMiningRunner:
         self._stop_event = threading.Event()
         self._stats_lock = threading.Lock()
         self._budget_tripped = False
+        self._activity_lock = threading.Lock()
+        self._active_articles: dict[str, dict[str, Any]] = {}
+        self.activity = AgentActivityTracker(self.output_dir.parent)
+        self.activity_file = self.output_dir.parent / "active_articles.json"
 
         self.guard = None
         self.retry_limit = 3
+
+    def _flush_active_locked(self, run_id: str = "") -> None:
+        payload = {
+            "pid": os.getpid(),
+            "run_id": run_id,
+            "updated_ts": time.time(),
+            "active": sorted(
+                self._active_articles.values(),
+                key=lambda x: (x.get("started_at", 0.0), x.get("worker_id", "")),
+            ),
+        }
+        tmp = self.activity_file.with_suffix(".json.tmp")
+        raw = json.dumps(payload, ensure_ascii=False)
+        for _ in range(3):
+            try:
+                self.activity_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(raw, encoding="utf-8")
+                os.replace(tmp, self.activity_file)
+                return
+            except Exception:
+                time.sleep(0.02)
+
+    def _set_active(
+        self,
+        article: dict[str, Any],
+        worker_id: str,
+        run_id: str,
+        stage: str,
+        *,
+        page_count: int | None = None,
+        selected_pages: list[int] | None = None,
+    ) -> None:
+        aid = article["article_id"]
+        with self._activity_lock:
+            cur = self._active_articles.get(aid)
+            now = time.time()
+            entry = {
+                "article_id": aid,
+                "work_id": article.get("work_id", ""),
+                "title": article.get("title", ""),
+                "source_kind": article.get("source_kind", ""),
+                "url": article.get("url", ""),
+                "worker_id": worker_id,
+                "stage": stage,
+                "page_count": page_count if page_count is not None else (cur.get("page_count", 0) if cur else int(article.get("page_count") or 0)),
+                "selected_pages": selected_pages if selected_pages is not None else (cur.get("selected_pages", []) if cur else []),
+                "started_at": cur["started_at"] if cur else now,
+                "stage_at": now,
+            }
+            self._active_articles[aid] = entry
+            self._flush_active_locked(run_id)
+
+        with suppress(Exception):
+            detail = entry["source_kind"] or ""
+            if entry["page_count"]:
+                detail += f" · 共 {entry['page_count']} 页"
+            if entry["selected_pages"]:
+                detail += f" · 选页 {entry['selected_pages']}"
+            self.activity.set_live(
+                worker_id, role="论文提取", action="在读论文", stage=stage,
+                target=entry["title"] or aid, detail=detail, url=entry["url"],
+            )
+
+    def _clear_active(self, article_id: str, run_id: str = "") -> None:
+        with self._activity_lock:
+            if article_id in self._active_articles:
+                self._active_articles.pop(article_id, None)
+                self._flush_active_locked(run_id)
 
     def _call(self, prompt, worker_id, run_id, article_id, stage):
         if self._stop_event.is_set() or (self.guard and self.stop_file.exists()):
@@ -140,6 +216,29 @@ class FactorMiningRunner:
             return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
 
         article_id = article["article_id"]
+        started = time.monotonic()
+        result = {"status": "error"}
+        try:
+            self._set_active(article, worker_id, run_id, "解析PDF")
+            result = self._process_one_body(article, worker_id, run_id)
+            return result
+        finally:
+            with suppress(Exception):
+                self._clear_active(article_id, run_id)
+            with suppress(Exception):
+                self.activity.clear_live(worker_id)
+            if result["status"] != "budget_stopped":
+                with suppress(Exception):
+                    self.activity.record_event(
+                        worker_id, role="论文提取", action="阅读论文", status=result["status"],
+                        target=article.get("title") or article_id, url=article.get("url") or "",
+                        detail=(f"入库 {result.get('accepted', 0)} · 拦截 {result.get('blocked', 0)}"
+                                f" · 缺口 {result.get('gaps', 0)}"),
+                        tokens=result.get("tokens", 0), duration_s=time.monotonic() - started,
+                    )
+
+    def _process_one_body(self, article: dict[str, Any], worker_id: str, run_id: str) -> dict[str, Any]:
+        article_id = article["article_id"]
         work_id = article["work_id"]
         local_path = article.get("local_path") or ""
         if not local_path or not Path(local_path).is_file():
@@ -173,6 +272,10 @@ class FactorMiningRunner:
         user_prompt = build_user_prompt(article, selected_pages, sliced_text)
 
         # Call LLM (Variable Intelligence layer)
+        self._set_active(
+            article, worker_id, run_id, "大模型提取",
+            page_count=doc.page_count, selected_pages=selected_pages,
+        )
         result = self._call(user_prompt, worker_id, run_id, article_id, "extract")
         if result is None:
             return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
@@ -223,6 +326,7 @@ class FactorMiningRunner:
             blocked += 1
 
         # Deterministic Hook 1 -> Hook 2 -> bounded repair -> Hook 3
+        self._set_active(article, worker_id, run_id, "Hook核验入库")
         for cand in parsed.get("factors") or []:
             if not isinstance(cand, dict):
                 continue
@@ -239,6 +343,7 @@ class FactorMiningRunner:
                     f"未通过静态语法校验，错误原因：{dsl.reason}。\n"
                     f"请仅修正语法错误（禁止使用 Python 语法或编造算子），返回严格 JSON: {{\"formula_expr\": \"...\"}}。"
                 )
+                self._set_active(article, worker_id, run_id, "DSL语法修复")
                 repair = self._call(repair_prompt, worker_id, run_id, article_id, "repair")
                 if repair is None:
                     # Defer this paper rather than treating budget exhaustion as a DSL error.
@@ -352,27 +457,40 @@ class FactorMiningRunner:
         }
 
         if articles:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                future_map = {
-                    pool.submit(self._process_one, art, f"agent-{(i % self.max_workers) + 1:02d}", run_id): art
-                    for i, art in enumerate(articles)
-                }
-                for fut in concurrent.futures.as_completed(future_map):
-                    try:
-                        res = fut.result()
-                    except Exception as exc:
-                        self.store.update_article_status(
-                            future_map[fut]["article_id"], "FAILED",
-                            error_msg=type(exc).__name__, inc_retry=True)
-                        stats["worker_errors"] = stats.get("worker_errors", 0) + 1
-                        continue
-                    if res["status"] == "done":
-                        stats["articles_done"] += 1
-                    stats["factors_accepted"] += res["accepted"]
-                    stats["records_blocked"] += res["blocked"]
-                    stats["operator_gaps_found"] += res["gaps"]
-                    stats["total_tokens"] += res["tokens"]
-                    stats["total_cost_rmb"] += res["cost"]
+            try:
+                # A slow job can outlive many later submissions. Keep IDs tied to threads.
+                worker = threading.local()
+                numbers = itertools.count(1)
+
+                def process(article):
+                    if not hasattr(worker, "id"):
+                        worker.id = f"agent-{next(numbers):02d}"
+                    return self._process_one(article, worker.id, run_id)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                    future_map = {pool.submit(process, art): art for art in articles}
+                    for fut in concurrent.futures.as_completed(future_map):
+                        try:
+                            res = fut.result()
+                        except Exception as exc:
+                            self.store.update_article_status(
+                                future_map[fut]["article_id"], "FAILED",
+                                error_msg=type(exc).__name__, inc_retry=True)
+                            stats["worker_errors"] = stats.get("worker_errors", 0) + 1
+                            continue
+                        if res["status"] == "done":
+                            stats["articles_done"] += 1
+                        stats["factors_accepted"] += res["accepted"]
+                        stats["records_blocked"] += res["blocked"]
+                        stats["operator_gaps_found"] += res["gaps"]
+                        stats["total_tokens"] += res["tokens"]
+                        stats["total_cost_rmb"] += res["cost"]
+            finally:
+                with suppress(Exception):
+                    self.activity.clear_prefix("agent-")
+                with self._activity_lock:
+                    self._active_articles.clear()
+                    self._flush_active_locked(run_id)
 
         stats["wall_seconds"] = round(time.perf_counter() - t0, 3)
         stats["budget_tripped"] = self._budget_tripped

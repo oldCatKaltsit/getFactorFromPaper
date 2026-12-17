@@ -16,29 +16,34 @@ import argparse
 import ctypes
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import PACKAGE_ROOT
+from .activity import read_agent_events
 from .budget import usage
 from .db import StateStore
 from .hooks import hook_export_outputs
 from .report_gen import generate_all_reports
 from .runner import load_config
+from .scheduler import build_scout_ids, split_agent_pool
 
 _PROC_LOCK = threading.Lock()
 
 
 def _is_pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
+    if not isinstance(pid, int) or not 0 < pid <= 0x7fffffff:
         return False
     if os.name == "nt":
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -269,6 +274,8 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
             "report_hour": int(scheduler.get("report_hour", 18)),
             "report_downloads": int(scheduler.get("report_downloads", 0)),
             "report_index": bool(scheduler.get("report_index", True)),
+            "continuous_search": bool(scheduler.get("continuous_search", False)),
+            "scout_workers": max(1, min(20, int(scheduler.get("scout_workers", 5)))),
             "retries": int(scheduler.get("retries", 3)),
         },
         "console_defaults": {
@@ -338,6 +345,10 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         sched["report_downloads"] = _num(s_in["report_downloads"], 0, 50, "report_downloads", as_int=True)
     if "report_index" in s_in:
         sched["report_index"] = bool(s_in["report_index"])
+    if "continuous_search" in s_in:
+        sched["continuous_search"] = bool(s_in["continuous_search"])
+    if "scout_workers" in s_in:
+        sched["scout_workers"] = _num(s_in["scout_workers"], 1, 20, "scout_workers", as_int=True)
     if "retries" in s_in:
         sched["retries"] = _num(s_in["retries"], 0, 10, "retries", as_int=True)
     data["scheduler"] = sched
@@ -382,6 +393,309 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
     return read_safe_settings(config_path, example_path)
 
 
+def _live_snapshot(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        age = time.time() - float(data["updated_ts"])
+        if 0 <= age <= 300 and _is_pid_alive(int(data["pid"])):
+            return data
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        pass
+    return {}
+
+
+def _read_active_articles(runs_dir: Path) -> list[dict[str, Any]]:
+    items = _live_snapshot(runs_dir / "active_articles.json").get("active")
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _activity_seconds(value):
+    try:
+        seconds = float(value)
+        return seconds if 0 < seconds < 1e11 else 0
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _activity_timestamp(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
+def _recent_agent_calls(db_path: Path):
+    if not db_path.is_file():
+        return []
+    try:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=0.2)) as db:
+            db.row_factory = sqlite3.Row
+            return db.execute("""
+                WITH recent AS (SELECT * FROM telemetry ORDER BY id DESC LIMIT 1000)
+                SELECT t.worker_id AS agent_id, max(t.created_at) AS ts,
+                       coalesce(nullif(a.title,''), t.article_id) AS target, a.url,
+                       sum(t.total_tokens) AS tokens, sum(t.latency_ms)/1000.0 AS duration_s,
+                       t.status, count(*) AS calls
+                FROM recent t LEFT JOIN articles a ON a.article_id=t.article_id
+                GROUP BY t.run_id, t.worker_id, t.article_id
+                ORDER BY ts DESC LIMIT 300
+            """).fetchall()
+    except (OSError, sqlite3.Error):
+        return []
+
+
+def collect_agent_activity(
+    db_path,
+    runs_dir,
+    file_status,
+    proc_info,
+    *,
+    active_articles=None,
+    scout_workers=5,
+    total_workers=50,
+):
+    eff_scouts, eff_readers = split_agent_pool(total_workers, scout_workers)
+    scout_ids = build_scout_ids(eff_scouts)
+    scout_set = set(scout_ids)
+    reader_ids = [f"agent-{i:02d}" for i in range(1, eff_readers + 1)]
+    ids = scout_ids + reader_ids
+    counts = dict.fromkeys(ids, 0)
+    all_known_readers = {f"agent-{i:02d}" for i in range(1, 51)}
+    live = {}
+    snapshot = _live_snapshot(runs_dir / "agent_live.json")
+    agents = snapshot.get("agents")
+    if isinstance(agents, dict):
+        for raw_key, item in agents.items():
+            key = "scout-arxiv" if raw_key == "scout-net" else raw_key
+            if not isinstance(item, dict):
+                continue
+            if key in counts:
+                live[key] = dict(item, agent_id=key)
+            elif key.startswith("scout-"):
+                counts[key] = 0
+                ids.insert(len(scout_ids), key)
+                scout_set.add(key)
+                live[key] = dict(item, agent_id=key)
+            elif key in all_known_readers:
+                counts[key] = 0
+                ids.append(key)
+                live[key] = dict(item, agent_id=key)
+
+    if active_articles is None:
+        active_articles = _read_active_articles(runs_dir)
+    for article in active_articles:
+        key = str(article.get("worker_id"))
+        if key in all_known_readers:
+            if key not in counts:
+                counts[key] = 0
+                ids.append(key)
+            current = live.get(key, {})
+            if not current or _activity_seconds(article.get("stage_at")) > _activity_seconds(current.get("updated_at")):
+                live[key] = dict(agent_id=key, role="论文提取", action="在读论文",
+                                 stage=article.get("stage"), target=article.get("title"),
+                                 detail=article.get("source_kind"), url=article.get("url"),
+                                 started_at=article.get("started_at"))
+
+    for item in live.values():
+        item["started_at"] = _activity_seconds(item.get("started_at")) or time.time()
+
+    if file_status.get("phase") == "collecting" and not any(k in live for k in scout_set):
+        pid = file_status.get("pid") or proc_info.get("pid")
+        if _is_pid_alive(pid) or (not pid and proc_info.get("running")):
+            live["scout-arxiv"] = dict(
+                agent_id="scout-arxiv", role="联网采集", action="在网上找文章",
+                stage="collecting", target="多源并发采集", detail="等待来源更新",
+                started_at=_activity_timestamp(file_status.get("updated")) or time.time(),
+            )
+
+    timeline = []
+    completed = {}
+    for raw_event in read_agent_events(runs_dir, limit=300):
+        raw_key = raw_event.get("agent_id")
+        key = "scout-arxiv" if raw_key == "scout-net" else raw_key
+        ts = _activity_timestamp(raw_event.get("ts"))
+        if not isinstance(key, str) or not ts:
+            continue
+        if not (key in counts or key.startswith("scout-") or key in all_known_readers):
+            continue
+        event = dict(raw_event, agent_id=key) if key != raw_key else raw_event
+        timeline.append(event)
+        completed.setdefault((key, str(event.get("target"))), []).append(ts)
+
+    for row in _recent_agent_calls(db_path):
+        key, target = row["agent_id"], row["target"]
+        ts = _activity_timestamp(row["ts"])
+        if key not in all_known_readers or not ts:
+            continue
+        if any(abs(ts - end) <= 5 for end in completed.get((key, target), [])):
+            continue
+        current = live.get(key, {})
+        if current.get("target") == target and ts >= (current.get("started_at") or 0):
+            continue
+        timeline.append(dict(row, role="论文提取", action="阅读论文", stage="模型调用",
+                             detail=f"历史调用 {row['calls']} 次", duration_s=round(row["duration_s"] or 0, 2)))
+
+    timeline.sort(key=lambda event: _activity_timestamp(event["ts"]), reverse=True)
+    for event in timeline:
+        aid = event["agent_id"]
+        if aid in counts:
+            counts[aid] += 1
+    roster = []
+    for key in ids:
+        role = "联网采集" if key in scout_set else "论文提取"
+        item = dict(agent_id=key, role=role, action="空闲待机")
+        item.update(live.get(key, {}))
+        roster.append(dict(item, busy=key in live, completed_count=counts[key]))
+    scouting_count = sum(1 for k in scout_set if k in live)
+    return {
+        "live": list(live.values()), "roster": roster, "timeline": timeline,
+        "summary": dict(busy_count=len(live), total_agents=len(ids),
+                        total_workers=max(1, min(50, int(total_workers or 1))),
+                        scout_total=len(scout_set),
+                        reader_total=len(ids) - len(scout_set),
+                        scouting=scouting_count > 0, scouting_count=scouting_count,
+                        reading_count=len(live) - scouting_count),
+    }
+
+
+def query_factors_library(
+    db_path: Path,
+    *,
+    q: str = "",
+    category: str = "",
+    verified: str = "",
+    page: int = 1,
+    page_size: int = 25,
+) -> dict[str, Any]:
+    page = max(1, int(page))
+    page_size = max(1, min(100, int(page_size)))
+    out: dict[str, Any] = {
+        "total": 0,
+        "all_total": 0,
+        "verified_total": 0,
+        "page": page,
+        "page_size": page_size,
+        "category_counts": {},
+        "items": [],
+    }
+    if not db_path.is_file():
+        return out
+
+    with StateStore(db_path) as store:
+        with store.transaction() as conn:
+            totals = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(evidence_verified), 0) FROM factors"
+            ).fetchone()
+            out["all_total"] = int(totals[0])
+            out["verified_total"] = int(totals[1])
+            out["category_counts"] = {
+                str(r[0]): int(r[1])
+                for r in conn.execute(
+                    "SELECT category, COUNT(*) FROM factors GROUP BY category"
+                ).fetchall()
+            }
+
+            where: list[str] = []
+            params: list[Any] = []
+            if category.strip():
+                where.append("f.category = ?")
+                params.append(category.strip())
+            if verified in ("1", "true", "yes"):
+                where.append("f.evidence_verified = 1")
+            elif verified in ("0", "false", "no"):
+                where.append("f.evidence_verified = 0")
+            if q.strip():
+                like = f"%{q.strip()}%"
+                where.append(
+                    "(f.factor_id LIKE ? OR f.name_cn LIKE ? OR f.name_en LIKE ? "
+                    "OR f.formula_expr LIKE ? OR f.subcategory LIKE ? "
+                    "OR f.work_id LIKE ? OR COALESCE(a.title, '') LIKE ?)"
+                )
+                params.extend([like] * 7)
+
+            where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+            total_row = conn.execute(
+                f"SELECT COUNT(*) FROM factors f LEFT JOIN articles a ON f.article_id = a.article_id{where_sql}",
+                params,
+            ).fetchone()
+            out["total"] = int(total_row[0])
+
+            offset = (page - 1) * page_size
+            rows = conn.execute(
+                f"""SELECT f.factor_id, f.article_id, f.work_id, f.name_cn, f.name_en,
+                           f.category, f.subcategory, f.frequency, f.formula_expr,
+                           f.trust_tier, f.evidence_verified, f.meta_json, f.ir_json, f.created_at,
+                           COALESCE(a.title, '') AS article_title,
+                           COALESCE(a.url, '') AS article_url,
+                           COALESCE(a.source_kind, '') AS source_kind,
+                           COALESCE(a.authors, '') AS article_authors,
+                           COALESCE(a.published, '') AS article_published
+                    FROM factors f
+                    LEFT JOIN articles a ON f.article_id = a.article_id
+                    {where_sql}
+                    ORDER BY f.created_at DESC, f.factor_id DESC
+                    LIMIT ? OFFSET ?""",
+                (*params, page_size, offset),
+            ).fetchall()
+
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["meta"] = json.loads(d.pop("meta_json") or "{}")
+                except Exception:
+                    d["meta"] = {}
+                try:
+                    d["ir"] = json.loads(d.pop("ir_json") or "{}")
+                except Exception:
+                    d["ir"] = {}
+                items.append(d)
+            out["items"] = items
+    return out
+
+
+def query_operator_gaps(db_path: Path, *, q: str = "", limit: int = 100) -> dict[str, Any]:
+    out: dict[str, Any] = {"total": 0, "summary": [], "items": []}
+    if not db_path.is_file():
+        return out
+    with StateStore(db_path) as store:
+        with store.transaction() as conn:
+            out["total"] = int(conn.execute("SELECT COUNT(*) FROM operator_gaps").fetchone()[0])
+            out["summary"] = [
+                {
+                    "operator_name": r[0],
+                    "count": int(r[1]),
+                    "suggested_signature": r[2] or "",
+                    "required_fields": r[3] or "",
+                }
+                for r in conn.execute(
+                    """SELECT operator_name, COUNT(*) AS cnt,
+                              MAX(suggested_signature), MAX(required_fields)
+                       FROM operator_gaps
+                       GROUP BY operator_name
+                       ORDER BY cnt DESC, operator_name ASC
+                       LIMIT 40"""
+                ).fetchall()
+            ]
+            where_sql = ""
+            params: list[Any] = []
+            if q.strip():
+                like = f"%{q.strip()}%"
+                where_sql = " WHERE operator_name LIKE ? OR factor_name LIKE ? OR formula_expr LIKE ? OR work_id LIKE ?"
+                params.extend([like] * 4)
+            rows = conn.execute(
+                f"""SELECT id, operator_name, suggested_signature, work_id, factor_name,
+                           formula_expr, page_ref, required_fields, notes, created_at
+                    FROM operator_gaps
+                    {where_sql}
+                    ORDER BY id DESC LIMIT ?""",
+                (*params, max(1, min(300, int(limit)))),
+            ).fetchall()
+            out["items"] = [dict(r) for r in rows]
+    return out
+
+
 def collect_status_snapshot(
     *,
     db_path: Path,
@@ -405,9 +719,23 @@ def collect_status_snapshot(
     counts = {"factors": 0, "verified": 0, "blocked": 0, "operator_gaps": 0}
     recent_runs: list[dict[str, Any]] = []
     recent_factors: list[dict[str, Any]] = []
+    recent_articles: list[dict[str, Any]] = []
+    up_next_articles: list[dict[str, Any]] = []
+    active_articles = _read_active_articles(runs_dir)
     tok_breakdown: dict[str, dict[str, int]] = {
         "today": {"prompt_miss": 0, "cached": 0, "completion": 0, "total": 0},
         "total": {"prompt_miss": 0, "cached": 0, "completion": 0, "total": 0},
+    }
+    token_rate: dict[str, Any] = {
+        "tok_per_sec_10s": 0.0,
+        "out_per_sec_10s": 0.0,
+        "calls_10s": 0,
+        "tok_per_sec_60s": 0.0,
+        "out_per_sec_60s": 0.0,
+        "calls_60s": 0,
+        "latest_run_tok_per_sec": 0.0,
+        "avg_call_tok_per_sec": 0.0,
+        "avg_call_out_tok_per_sec": 0.0,
     }
 
     if db_path.is_file():
@@ -442,6 +770,37 @@ def collect_status_snapshot(
                     "total": p_d + o_d,
                 }
 
+                # Real-time tok/s metrics from telemetry timestamps
+                now_utc = datetime.now(timezone.utc)
+                cut_10s = (now_utc - timedelta(seconds=10)).isoformat()
+                cut_60s = (now_utc - timedelta(seconds=60)).isoformat()
+                r10 = conn.execute(
+                    "SELECT COALESCE(SUM(total_tokens),0), COALESCE(SUM(completion_tokens),0), COUNT(*) FROM telemetry WHERE created_at >= ?",
+                    (cut_10s,),
+                ).fetchone()
+                r60 = conn.execute(
+                    "SELECT COALESCE(SUM(total_tokens),0), COALESCE(SUM(completion_tokens),0), COUNT(*) FROM telemetry WHERE created_at >= ?",
+                    (cut_60s,),
+                ).fetchone()
+                token_rate["tok_per_sec_10s"] = round(int(r10[0]) / 10.0, 1)
+                token_rate["out_per_sec_10s"] = round(int(r10[1]) / 10.0, 1)
+                token_rate["calls_10s"] = int(r10[2])
+                token_rate["tok_per_sec_60s"] = round(int(r60[0]) / 60.0, 1)
+                token_rate["out_per_sec_60s"] = round(int(r60[1]) / 60.0, 1)
+                token_rate["calls_60s"] = int(r60[2])
+
+                call_rows = conn.execute(
+                    """SELECT total_tokens, completion_tokens, latency_ms
+                       FROM telemetry
+                       WHERE status = 'ok' AND latency_ms > 0
+                       ORDER BY id DESC LIMIT 20"""
+                ).fetchall()
+                if call_rows:
+                    sum_lat_s = sum(float(x[2]) for x in call_rows) / 1000.0
+                    if sum_lat_s > 0:
+                        token_rate["avg_call_tok_per_sec"] = round(sum(int(x[0]) for x in call_rows) / sum_lat_s, 1)
+                        token_rate["avg_call_out_tok_per_sec"] = round(sum(int(x[1]) for x in call_rows) / sum_lat_s, 1)
+
                 recent_runs = [
                     dict(r)
                     for r in conn.execute(
@@ -451,6 +810,13 @@ def collect_status_snapshot(
                            FROM runs ORDER BY started_at DESC LIMIT 8"""
                     ).fetchall()
                 ]
+                for rr in recent_runs:
+                    ws = float(rr.get("wall_seconds") or 0)
+                    tt = int(rr.get("total_tokens") or 0)
+                    if ws > 0 and tt > 0:
+                        token_rate["latest_run_tok_per_sec"] = round(tt / ws, 1)
+                        break
+
                 recent_factors = [
                     dict(r)
                     for r in conn.execute(
@@ -458,6 +824,31 @@ def collect_status_snapshot(
                            FROM factors ORDER BY created_at DESC LIMIT 8"""
                     ).fetchall()
                 ]
+
+                recent_articles = [
+                    dict(r)
+                    for r in conn.execute(
+                        """SELECT a.article_id, a.work_id, a.source_kind, a.title, a.url,
+                                  a.status, a.page_count, a.error_msg, a.updated_at,
+                                  (SELECT COUNT(*) FROM factors f WHERE f.article_id = a.article_id) AS factor_count,
+                                  (SELECT COUNT(*) FROM blocked_records b WHERE b.article_id = a.article_id) AS blocked_count,
+                                  (SELECT COALESCE(SUM(t.total_tokens), 0) FROM telemetry t WHERE t.article_id = a.article_id) AS tokens
+                           FROM articles a
+                           WHERE a.status IN ('DONE', 'OCR_NEEDED', 'FAILED')
+                           ORDER BY a.updated_at DESC
+                           LIMIT 15"""
+                    ).fetchall()
+                ]
+
+                active_ids = {str(x.get("article_id", "")) for x in active_articles}
+                up_next_raw = conn.execute(
+                    """SELECT article_id, work_id, source_kind, title, url, status, page_count, updated_at
+                       FROM articles
+                       WHERE status IN ('READY', 'PENDING')
+                       ORDER BY updated_at ASC, article_id ASC
+                       LIMIT 20"""
+                ).fetchall()
+                up_next_articles = [dict(r) for r in up_next_raw if r["article_id"] not in active_ids][:12]
 
     next_search = sched_cursor.get("next_search") or 0
     cooldown_left = max(0, int(float(next_search) - time.time())) if next_search else 0
@@ -471,6 +862,8 @@ def collect_status_snapshot(
         proc_info["workers"] = int(((file_status.get("sources") or {}).get("batch") or {}).get("max_workers") or (2 if proc_info["engine"] == "DSH" else 5))
         proc_info["max_engine_workers"] = 2 if proc_info["engine"] == "DSH" else 50
 
+    pool_total = int(proc_info.get("workers") or 0) if proc_info.get("running") else int(settings["console_defaults"]["workers"])
+    pool_total = max(1, min(50, pool_total))
     return {
         "phase": file_status.get("phase", "idle"),
         "updated": file_status.get("updated", ""),
@@ -483,6 +876,16 @@ def collect_status_snapshot(
         "counts": counts,
         "spend": spend,
         "token_breakdown": tok_breakdown,
+        "token_rate": token_rate,
+        "active_articles": active_articles,
+        "agent_activity": collect_agent_activity(
+            db_path, runs_dir, file_status, proc_info,
+            active_articles=active_articles,
+            scout_workers=settings["scheduler"]["scout_workers"],
+            total_workers=pool_total,
+        ),
+        "recent_articles": recent_articles,
+        "up_next_articles": up_next_articles,
         "limits": {
             "daily_rmb": settings["scheduler"]["daily_rmb"],
             "daily_tokens": settings["scheduler"]["daily_tokens"],
@@ -681,7 +1084,134 @@ INDEX_HTML = r"""<!doctype html>
   .worker-dots { display: inline-flex; flex-wrap: wrap; gap: 3px; max-width: 240px; }
   .w-dot { width: 7px; height: 7px; border-radius: 2px; background: #26303d; }
   .w-dot.on { background: var(--green); box-shadow: 0 0 5px rgba(34,197,94,.5); }
+  .w-dot.scout { background: #38bdf8; box-shadow: 0 0 5px rgba(56,189,248,.5); }
   .w-dot.cap { background: #334155; }
+
+  /* Token/s Speed Telemetry & Sparkline */
+  .rate-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+    font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+    background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+  }
+  .rate-badge.hot {
+    background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.45); color: #7dd3fc;
+    box-shadow: 0 0 8px rgba(56,189,248,.2);
+  }
+  .rate-strip {
+    margin-top: 10px; padding-top: 8px; border-top: 1px dashed #26303d;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 11.5px; color: var(--muted); font-family: var(--mono);
+  }
+  .rate-metrics { display: flex; flex-wrap: wrap; gap: 12px; }
+  .rate-metrics strong { color: var(--text); font-weight: 600; }
+  .spark {
+    display: inline-flex; align-items: flex-end; gap: 2px; height: 22px; padding: 2px 4px;
+    background: #0d1117; border: 1px solid #222b38; border-radius: 5px;
+  }
+  .spark-bar {
+    width: 4px; min-height: 2px; border-radius: 1px; background: #334155;
+    transition: height .3s ease;
+  }
+  .spark-bar.hot { background: #38bdf8; }
+
+  /* Live Reading Articles Window */
+  #agentRoster { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:5px; max-height:175px; overflow:auto; margin:12px 0; }
+  .agent-chip { text-align:left; font:12px/1.6 var(--sans); color:var(--muted); background:var(--bg); border:1px solid var(--border); padding:6px; border-radius:6px; cursor:pointer; }
+  .agent-chip[aria-pressed=true] { border-color:var(--accent); background:var(--panel-2); }
+  .agent-chip.reading { color:var(--green); }
+  .agent-chip.scouting { color:#38d9fa; }
+  .reading b, .scouting b { animation:agentPulse 1.6s ease-in-out infinite; }
+  @keyframes agentPulse { 50% { opacity:.5; } }
+  #agentsPanel .seg-tabs, #agentsPanel h2 { flex-wrap:wrap; }
+  #agentSummary, .agent-event small { color:var(--muted); font-size:12px; }
+  .agent-event { border-bottom:1px solid var(--border); padding:6px 0; font-size:13px; line-height:1.9; overflow-wrap:anywhere; }
+  .agent-event a, .agent-event strong { color:#79b8ff; }
+  .art-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow: auto; }
+  .art-item {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 9px 11px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+  }
+  .art-item.live { border-color: rgba(59,130,246,.42); background: rgba(59,130,246,.07); }
+  .art-main { min-width: 0; flex: 1; }
+  .art-title {
+    font-size: 13px; font-weight: 500; color: var(--text); line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .art-title a { color: #93c5fd; text-decoration: none; }
+  .art-title a:hover { text-decoration: underline; }
+  .art-meta {
+    margin-top: 4px; display: flex; flex-wrap: wrap; gap: 8px; font-size: 11.5px;
+    color: var(--muted); font-family: var(--mono);
+  }
+  .stage-tag {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px;
+    font-size: 11px; font-weight: 600; font-family: var(--mono); white-space: nowrap;
+    background: rgba(59,130,246,.18); color: #93c5fd; border: 1px solid rgba(59,130,246,.4);
+  }
+  .stage-tag.parse { background: rgba(245,158,11,.15); color: #fcd34d; border-color: rgba(245,158,11,.4); }
+  .stage-tag.hook { background: rgba(34,197,94,.16); color: #86efac; border-color: rgba(34,197,94,.4); }
+  .stage-tag.repair { background: rgba(168,85,247,.16); color: #d8b4fe; border-color: rgba(168,85,247,.4); }
+  .stage-tag.done { background: rgba(34,197,94,.14); color: #86efac; border-color: rgba(34,197,94,.35); }
+  .stage-tag.fail { background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.4); }
+  .stage-tag.queue { background: rgba(148,163,184,.14); color: #cbd5e1; border-color: rgba(148,163,184,.35); }
+  .art-empty {
+    padding: 18px 12px; text-align: center; color: var(--muted); font-size: 12.5px;
+    border: 1px dashed var(--border); border-radius: 8px;
+  }
+
+  /* Clickable KPI & Factor Library Modal */
+  .card.clickable { cursor: pointer; transition: border-color .15s, background .15s; }
+  .card.clickable:hover { border-color: var(--accent); background: #1a212b; }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 999; background: rgba(7,10,15,.78);
+    backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; padding: 18px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: min(1320px, 100%); height: min(88vh, 860px); background: var(--panel);
+    border: 1px solid #354152; border-radius: 12px; display: flex; flex-direction: column;
+    overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,.55);
+  }
+  .modal-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 13px 18px; border-bottom: 1px solid var(--border); background: #131820;
+  }
+  .modal-head h2 { margin: 0; font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+  .modal-toolbar {
+    padding: 11px 18px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap;
+    align-items: center; gap: 10px; background: var(--panel);
+  }
+  .modal-toolbar input[type="text"] { width: 280px; max-width: 100%; }
+  .cat-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cat-chip {
+    font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--muted); cursor: pointer;
+  }
+  .cat-chip.active { background: rgba(59,130,246,.22); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .modal-body {
+    flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.9fr);
+  }
+  @media (max-width: 980px) { .modal-body { grid-template-columns: 1fr; } }
+  .modal-list { overflow: auto; border-right: 1px solid var(--border); padding: 0 14px 14px; }
+  .modal-detail { overflow: auto; padding: 14px 16px; background: #12171f; }
+  .modal-list tr.sel { background: rgba(59,130,246,.16); }
+  .modal-list tbody tr { cursor: pointer; }
+  .modal-list tbody tr:hover { background: rgba(59,130,246,.09); }
+  .pager {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 18px; border-top: 1px solid var(--border); background: #131820; font-size: 12px; color: var(--muted);
+  }
+  .detail-kv { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 6px 10px; font-size: 12px; margin-top: 10px; }
+  .detail-kv .dk { color: var(--muted); }
+  .detail-kv .dv { color: var(--text); word-break: break-word; font-family: var(--mono); }
+  .dsl-box {
+    background: #0a0e14; border: 1px solid #2b3648; border-radius: 7px; padding: 10px 12px;
+    font-family: var(--mono); font-size: 12.5px; color: #93c5fd; word-break: break-all; margin: 8px 0;
+  }
+  .ev-box {
+    background: rgba(16,185,129,.08); border: 1px solid rgba(16,185,129,.3); border-radius: 7px;
+    padding: 8px 10px; font-size: 12px; color: #d1fae5; margin-top: 8px; line-height: 1.5;
+  }
 </style>
 </head>
 <body>
@@ -695,6 +1225,8 @@ INDEX_HTML = r"""<!doctype html>
     <div class="actions">
       <button id="btnStart" class="primary" onclick="startRun()">▶ 保存并启动</button>
       <button id="btnStop" class="danger" onclick="stopRun()">■ 优雅暂停</button>
+      <button onclick="openScoutModal()">🔍 找论文 Agent <span id="btnScoutCnt" style="font-family:var(--mono);opacity:.85;">(5)</span></button>
+      <button onclick="openFactorLib('factors')">📚 查看因子库 <span id="btnLibCnt" style="font-family:var(--mono);opacity:.85;">(0)</span></button>
       <button onclick="collectOnce()">↓ 仅联网采集一轮</button>
       <button onclick="resetCooldown()">↻ 清除搜索冷却</button>
       <button onclick="exportReports()">📄 导出 CSV 与周报</button>
@@ -732,6 +1264,7 @@ INDEX_HTML = r"""<!doctype html>
             <button id="tabToday" class="seg-tab active" onclick="setTokScope('today')">今日</button>
             <button id="tabTotal" class="seg-tab" onclick="setTokScope('total')">累计</button>
           </span>
+          <span id="tokRateBadge" class="rate-badge" title="实时每秒 Token 消耗速率">⚡ 0 tok/s</span>
           <span id="tokDeltaPill" class="delta-pill">+0 tok</span>
         </div>
         <div class="gauge-num" id="tokWindowHeadline">0 / 60.00M (0.00%)</div>
@@ -758,6 +1291,15 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <span id="lgCost" style="font-family:var(--mono);color:var(--text);">¥0.0000 / ¥100</span>
       </div>
+      <div class="rate-strip">
+        <div class="rate-metrics">
+          <span>近10s: <strong id="rt10">0 tok/s</strong></span>
+          <span>近60s: <strong id="rt60">0 tok/s</strong></span>
+          <span>上批均速: <strong id="rtRun">0 tok/s</strong></span>
+          <span>单次生成: <strong id="rtCall">0 tok/s</strong></span>
+        </div>
+        <div class="spark" id="rateSpark" title="最近 20 次采样每秒 Token 吞吐趋势"></div>
+      </div>
     </div>
   </div>
 
@@ -774,8 +1316,8 @@ INDEX_HTML = r"""<!doctype html>
       <div class="bar" id="barTotalRmb"><span style="width:0%"></span></div>
       <div class="kpi-sub"><span id="kpiTotalPct">0%</span><span id="kpiTotalTok">0 / 60M tok</span></div>
     </div>
-    <div class="card">
-      <div class="kpi-label">合格因子库（18字段 C级）</div>
+    <div class="card clickable" onclick="openFactorLib('factors')" title="点击打开完整标准因子库浏览器">
+      <div class="kpi-label">合格因子库（18字段 C级 · 点击查看）</div>
       <div class="kpi-val" id="kpiFactors">0 条</div>
       <div class="kpi-sub"><span id="kpiVerified">证据核验 0</span><span id="kpiGaps">算子缺口 0</span></div>
     </div>
@@ -931,6 +1473,13 @@ INDEX_HTML = r"""<!doctype html>
         </div>
       </div>
 
+      <div class="form-group">
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;">
+          <input id="continuous_search" type="checkbox" />
+          <span>🔥 空队列不间断续搜（队列读完后不等冷却，5路采集 Agent 自动翻页续搜，遇429自动退避）</span>
+        </label>
+      </div>
+
       <div class="form-footer">
         <button onclick="saveConfig()">💾 仅保存配置</button>
         <button class="primary" onclick="startRun()">▶ 保存并按上述时长启动</button>
@@ -940,6 +1489,41 @@ INDEX_HTML = r"""<!doctype html>
 
     <!-- Right: Live Monitor & Logs -->
     <div class="stack">
+      <div class="card" id="agentsPanel">
+        <h2 class="sec-title">
+          <span>🤖 Agent 状态与活动轨迹</span>
+          <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="pill" id="agentSummary"></span>
+            <button type="button" style="padding:3px 9px;font-size:12px;" onclick="openScoutModal()">🔍 调找论文数量</button>
+          </span>
+        </h2>
+        <div class="seg-tabs">
+          <button class="seg-tab active" data-view="all">全部动态</button>
+          <button class="seg-tab" data-view="busy">正在忙 (<span id="agentBusy">0</span>)</button>
+          <button class="seg-tab" data-view="scout">找文章 (scout)</button>
+          <button class="seg-tab" data-view="read">读论文 (agents)</button>
+        </div>
+        <div id="agentRoster" aria-label="Agent 名册"></div>
+        <button class="seg-tab" id="agentClear" hidden>清除筛选</button>
+        <div class="art-list" id="agentTimeline" aria-label="过去与现在活动时间线"></div>
+      </div>
+      <div class="card" id="articlesPanel">
+        <h2 class="sec-title">
+          <span style="display:flex;align-items:center;gap:10px;">
+            <span>📖 现在在看什么文章</span>
+            <span class="seg-tabs">
+              <button id="artTabActive" class="seg-tab active" onclick="setArtTab('active')">正在阅读 (<span id="cntArtActive">0</span>)</button>
+              <button id="artTabRecent" class="seg-tab" onclick="setArtTab('recent')">刚读完 (<span id="cntArtRecent">0</span>)</button>
+              <button id="artTabNext" class="seg-tab" onclick="setArtTab('next')">排队待读 (<span id="cntArtNext">0</span>)</button>
+            </span>
+          </span>
+          <span id="artPhaseHint" style="font-size:12px;color:var(--muted);font-weight:400;">实时同步</span>
+        </h2>
+        <div class="art-list" id="articlesList">
+          <div class="art-empty">等待加载文章阅读状态...</div>
+        </div>
+      </div>
+
       <div class="card">
         <h2 class="sec-title"><span>实时运行日志 (runs/console_runner.log)</span><span id="errSummary" style="font-size:12px;color:var(--amber);font-weight:400;"></span></h2>
         <div class="pill-row" id="queuePills" style="margin-bottom:10px;"></div>
@@ -959,7 +1543,13 @@ INDEX_HTML = r"""<!doctype html>
       </div>
 
       <div class="card">
-        <h2 class="sec-title"><span>最新入库标准因子</span><span style="font-size:12px;color:var(--muted);font-weight:400;">runs/outputs/factors_meta.csv</span></h2>
+        <h2 class="sec-title">
+          <span>最新入库标准因子</span>
+          <span style="display:flex;align-items:center;gap:10px;">
+            <span style="font-size:12px;color:var(--muted);font-weight:400;">runs/outputs/factors_meta.csv</span>
+            <button type="button" style="padding:3px 9px;font-size:12px;" onclick="openFactorLib('factors')">📚 查看全部因子库 →</button>
+          </span>
+        </h2>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -968,6 +1558,130 @@ INDEX_HTML = r"""<!doctype html>
             <tbody id="factorsBody"></tbody>
           </table>
         </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Scout Workers Adjuster Modal -->
+<div id="scoutModal" class="modal-backdrop" onclick="if (event.target === this) closeScoutModal()">
+  <div class="modal" style="width:min(640px,100%);height:auto;max-height:88vh;" role="dialog" aria-modal="true" aria-label="分配找论文与读论文 Agent 比例">
+    <div class="modal-head">
+      <h2>🔍 分配找论文 / 读论文 Agent 比例</h2>
+      <button type="button" class="danger" onclick="closeScoutModal()">✕ 关闭</button>
+    </div>
+    <div style="padding:18px 20px;overflow:auto;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;">
+        <label for="scoutRange" style="margin:0;color:var(--text);font-size:13.5px;font-weight:600;" id="scoutPoolTitle">总并发池 50 个 Agent 中的找论文名额</label>
+        <input id="scout_workers_modal" type="number" min="1" max="20" step="1" style="width:84px;text-align:center;font-size:15px;font-weight:700;" oninput="syncScoutPreview(this.value)" />
+      </div>
+      <input id="scoutRange" type="range" min="1" max="20" step="1" value="5" style="width:100%;accent-color:var(--accent);cursor:pointer;" oninput="syncScoutPreview(this.value)" />
+      <!-- Visual 2-Segment Pool Split Bar -->
+      <div style="margin:12px 0 6px;">
+        <div class="ctx-track" style="height:14px;">
+          <div class="ctx-seg" id="splitScoutSeg" style="width:10%;background:#38bdf8;"></div>
+          <div class="ctx-seg" id="splitReaderSeg" style="width:90%;background:#22c55e;"></div>
+        </div>
+        <div class="legend" style="margin-top:6px;">
+          <span class="lg-item"><i class="lg-dot" style="background:#38bdf8"></i><span id="splitScoutLabel">找论文 5 个</span></span>
+          <span class="lg-item"><i class="lg-dot" style="background:#22c55e"></i><span id="splitReaderLabel">读论文扒因子 45 个</span></span>
+          <span id="splitTotalLabel" style="font-family:var(--mono);color:var(--text);">合计 50 个 Agent</span>
+        </div>
+      </div>
+      <div class="presets" style="margin:10px 0 14px;">
+        <span class="chip" onclick="syncScoutPreview(1)">1 找 / 其余读</span>
+        <span class="chip" onclick="syncScoutPreview(3)">3 找 / 其余读</span>
+        <span class="chip" onclick="syncScoutPreview(5)">5 找 / 其余读（推荐）</span>
+        <span class="chip" onclick="syncScoutPreview(10)">10 找 / 其余读</span>
+        <span class="chip" onclick="syncScoutPreview(15)">15 找 / 其余读</span>
+        <span class="chip" onclick="syncScoutPreview(20)">20 找 / 其余读</span>
+      </div>
+      <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:14px;">
+        <div id="scoutAllocSummary" style="font-size:12.5px;color:var(--text);font-weight:600;margin-bottom:8px;"></div>
+        <div id="scoutAllocChips" class="pill-row"></div>
+        <div style="margin-top:10px;font-size:11.5px;color:var(--muted);line-height:1.5;">
+          说明：总 Agent 池始终严格等于左侧设定的「并发 Worker 数」（例如 <strong>50</strong> 个）。从中划出 <strong>X</strong> 个专门负责找文章，剩余 <strong>50 - X</strong> 个专门负责读论文扒因子（两者之和固定为总并发池，不会超出）。arXiv 固定 1 路防 429，其余找论文名额分给 Crossref 多关键词并发与东财/本地。运行中修改后<strong>下轮自动热生效</strong>。
+        </div>
+      </div>
+      <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;margin-bottom:14px;">
+        <input id="scoutModalContinuous" type="checkbox" />
+        <span>🔥 开启空队列不间断续搜（读完立刻再找，不等搜索冷却）</span>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" onclick="closeScoutModal()">取消</button>
+        <button type="button" class="primary" onclick="applyScoutWorkers()">💾 保存并立即应用</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Factor Library & Operator Gaps Explorer Modal -->
+<div id="factorLibModal" class="modal-backdrop" onclick="if (event.target === this) closeFactorLib()">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="标准因子库浏览器">
+    <div class="modal-head">
+      <h2>
+        <span>📚 因子库浏览器</span>
+        <span class="seg-tabs">
+          <button id="libTabFactors" class="seg-tab active" onclick="switchLibTab('factors')">标准因子库 (<span id="libTotalCnt">0</span>)</button>
+          <button id="libTabGaps" class="seg-tab" onclick="switchLibTab('gaps')">算子缺口库 (<span id="libGapCnt">0</span>)</button>
+        </span>
+      </h2>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <a href="/api/download/factors.csv" style="text-decoration:none;"><button type="button">⬇ 下载 18字段 CSV</button></a>
+        <button type="button" onclick="loadLibData()">↻ 刷新</button>
+        <button type="button" class="danger" onclick="closeFactorLib()">✕ 关闭</button>
+      </div>
+    </div>
+
+    <div class="modal-toolbar" id="libToolbar">
+      <input id="libSearch" type="text" placeholder="搜索因子名 / DSL表达式 / 论文标题 / Work ID..." oninput="onLibSearchInput()" />
+      <div class="cat-chips" id="libCatChips"></div>
+      <label id="libVerifiedWrap" style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);font-size:12px;">
+        <input id="libOnlyVerified" type="checkbox" onchange="libState.page=1;loadLibData()" /> 仅看证据核验 ✓
+      </label>
+    </div>
+
+    <div class="modal-body" id="libFactorsView">
+      <div class="modal-list">
+        <table>
+          <thead>
+            <tr>
+              <th>入库时间</th>
+              <th>因子名称</th>
+              <th>大类 / 频率</th>
+              <th>标准 DSL 表达式</th>
+              <th>证据</th>
+            </tr>
+          </thead>
+          <tbody id="libFactorsBody"></tbody>
+        </table>
+      </div>
+      <div class="modal-detail" id="libFactorDetail">
+        <div class="art-empty">点击左侧任意因子查看完整 18 字段公司标准元数据、原文证据与来源论文。</div>
+      </div>
+    </div>
+
+    <div class="modal-body" id="libGapsView" style="display:none;">
+      <div class="modal-list">
+        <div style="padding:10px 0 6px;font-size:12px;color:var(--muted);">高频缺失算子排行（按论文命中次数）</div>
+        <table>
+          <thead>
+            <tr><th>算子名</th><th>命中次数</th><th>建议签名</th><th>依赖字段</th></tr>
+          </thead>
+          <tbody id="libGapsSummaryBody"></tbody>
+        </table>
+      </div>
+      <div class="modal-detail">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">最近算子缺口工单明细</div>
+        <div id="libGapsDetailList" class="art-list" style="max-height:none;"></div>
+      </div>
+    </div>
+
+    <div class="pager" id="libPager">
+      <span id="libPagerInfo">第 1 页</span>
+      <div style="display:flex;gap:8px;">
+        <button id="libPrevBtn" type="button" onclick="changeLibPage(-1)">← 上一页</button>
+        <button id="libNextBtn" type="button" onclick="changeLibPage(1)">下一页 →</button>
       </div>
     </div>
   </div>
@@ -1000,11 +1714,192 @@ const fmtLocalTime = (iso) => {
   const ss = String(d.getSeconds()).padStart(2, '0');
   return `${mm}-${dd} ${hh}:${mi}:${ss}`;
 };
+const escHtml = (s) => String(s == null ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+const fmtRate = (v) => {
+  const n = Number(v || 0);
+  if (n >= 10000) return (n / 1000).toFixed(1) + 'K tok/s';
+  if (n >= 1000) return (n / 1000).toFixed(2) + 'K tok/s';
+  return Math.round(n) + ' tok/s';
+};
 
 let tokScope = 'today';
+let artTab = 'active';
 let lastStatus = null;
 let lastTotalTokensSeen = null;
+let lastStatusPollMs = 0;
+let lastInstantRate = 0;
+let rateHistory = new Array(20).fill(0);
 let clockOffsetMs = 0;
+
+const CATS = ['基础因子', '技术因子', '基本面因子', '风险因子', '情绪因子'];
+const libState = {
+  open: false,
+  tab: 'factors',
+  q: '',
+  category: '',
+  verified: '',
+  page: 1,
+  pageSize: 25,
+  total: 0,
+  items: [],
+  selectedId: null,
+  timer: null,
+};
+
+let agentView = 'all';
+let selectedAgent = '';
+
+function tickAgents() {
+  document.querySelectorAll('#agentsPanel [data-start]').forEach(el => {
+    const seconds = Math.max(0, Math.floor(Date.now()/1000 - Number(el.dataset.start)));
+    el.innerHTML = escHtml(seconds + 's');
+  });
+}
+
+let scoutWorkersConfigured = 5;
+
+function buildScoutIdsPreview(n) {
+  const k = Math.max(1, Math.min(20, Math.round(Number(n) || 5)));
+  if (k === 1) return ['scout-arxiv'];
+  if (k === 2) return ['scout-arxiv', 'scout-crossref-1'];
+  if (k === 3) return ['scout-arxiv', 'scout-crossref-1', 'scout-eastmoney'];
+  if (k === 4) return ['scout-arxiv', 'scout-crossref-1', 'scout-crossref-2', 'scout-eastmoney'];
+  const out = ['scout-arxiv', 'scout-eastmoney', 'scout-local'];
+  for (let i = 1; i <= k - 3; i++) out.push(`scout-crossref-${i}`);
+  return out;
+}
+
+function currentPoolTotal() {
+  const proc = (lastStatus && lastStatus.process) || {};
+  if (proc.running && Number(proc.workers) > 0) return Math.max(1, Math.min(50, Math.round(Number(proc.workers))));
+  return Math.max(1, Math.min(50, Math.round(Number($('workers').value) || 50)));
+}
+
+function splitPool(totalW, scoutW) {
+  const total = Math.max(1, Math.min(50, Math.round(Number(totalW) || 1)));
+  if (total === 1) return { scouts: 1, readers: 1, total: 1, maxScouts: 1 };
+  const maxScouts = Math.min(20, total - 1);
+  const scouts = Math.max(1, Math.min(maxScouts, Math.round(Number(scoutW) || 1)));
+  return { scouts, readers: total - scouts, total, maxScouts };
+}
+
+function syncScoutPreview(val) {
+  const totalW = currentPoolTotal();
+  const sp = splitPool(totalW, val);
+  $('scoutRange').max = sp.maxScouts;
+  $('scout_workers_modal').max = sp.maxScouts;
+  $('scoutRange').value = sp.scouts;
+  $('scout_workers_modal').value = sp.scouts;
+  $('scoutPoolTitle').textContent = `总并发池 ${sp.total} 个 Agent 中的找论文名额（1 ~ ${sp.maxScouts}）`;
+
+  const sPct = sp.total > 1 ? (sp.scouts / sp.total * 100) : 50;
+  const rPct = 100 - sPct;
+  $('splitScoutSeg').style.width = sPct.toFixed(1) + '%';
+  $('splitReaderSeg').style.width = rPct.toFixed(1) + '%';
+  $('splitScoutLabel').textContent = `找论文 ${sp.scouts} 个`;
+  $('splitReaderLabel').textContent = sp.total === 1 ? '读论文 1 个（与找论文串行复用）' : `读论文扒因子 ${sp.readers} 个`;
+  $('splitTotalLabel').textContent = `总池 ${sp.total} 个 Agent`;
+
+  const ids = buildScoutIdsPreview(sp.scouts);
+  const crCnt = ids.filter(x => x.startsWith('scout-crossref-')).length;
+  const hasEm = ids.includes('scout-eastmoney') ? 1 : 0;
+  const hasLoc = ids.includes('scout-local') ? 1 : 0;
+  $('scoutAllocSummary').textContent = `找论文分工：1×arXiv${hasEm ? ' + 1×东财研报' : ''}${hasLoc ? ' + 1×本地/BibTeX' : ''}${crCnt ? ` + ${crCnt}×Crossref并发` : ''}（剩余 ${sp.readers} 个专门读论文扒因子）`;
+  $('scoutAllocChips').innerHTML = ids.map(id => `<span class="pill" style="color:#7dd3fc;border-color:rgba(56,189,248,.4);">${escHtml(id)}</span>`).join('');
+}
+
+function openScoutModal() {
+  syncScoutPreview(scoutWorkersConfigured);
+  $('scoutModalContinuous').checked = !!$('continuous_search').checked;
+  $('scoutModal').classList.add('open');
+}
+
+function closeScoutModal() {
+  $('scoutModal').classList.remove('open');
+}
+
+async function applyScoutWorkers() {
+  const sp = splitPool(currentPoolTotal(), $('scout_workers_modal').value);
+  const n = sp.scouts;
+  const cont = !!$('scoutModalContinuous').checked;
+  try {
+    await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({ scheduler: { scout_workers: n, continuous_search: cont } }),
+    });
+    scoutWorkersConfigured = n;
+    $('continuous_search').checked = cont;
+    $('btnScoutCnt').textContent = `(${n}/${sp.total})`;
+    closeScoutModal();
+    showToast(`✓ 已分配总池 ${sp.total} 个 Agent = ${n} 找论文 + ${sp.readers} 读论文（${cont ? '不间断续搜已开启' : '按间隔搜索'}），下轮自动热生效！`, true);
+    await refreshStatus();
+  } catch (e) {
+    showToast('保存找论文 Agent 数量失败: ' + e.message, false);
+  }
+}
+
+function renderAgents(data) {
+  if (!data) return;
+  const {summary, roster, live, timeline} = data;
+  const scoutCnt = summary.scouting_count != null ? summary.scouting_count : (summary.scouting ? 1 : 0);
+  const scoutTot = summary.scout_total != null ? summary.scout_total : scoutWorkersConfigured;
+  const readTot = summary.reader_total != null ? summary.reader_total : Math.max(1, (summary.total_agents || 50) - scoutTot);
+  $('agentSummary').innerHTML = escHtml(
+    '找文章 ' + scoutCnt + '/' + scoutTot + ' · 读论文 ' + summary.reading_count + '/' + readTot +
+    ' · 总忙碌 ' + summary.busy_count + '/' + summary.total_agents);
+  $('btnScoutCnt').textContent = `(${scoutTot}/${summary.total_agents})`;
+  $('agentBusy').innerHTML = escHtml(summary.busy_count);
+  $('agentClear').hidden = !selectedAgent;
+  $('agentClear').innerHTML = '清除筛选 × ' + escHtml(selectedAgent);
+  document.querySelectorAll('#agentsPanel [data-view]').forEach(btn =>
+    btn.classList.toggle('active', btn.dataset.view === agentView));
+  const busy = new Set(live.map(a => a.agent_id));
+  const isScout = id => String(id || '').startsWith('scout-');
+  const visible = a => agentView === 'all' ||
+    (agentView === 'busy' && busy.has(a.agent_id)) ||
+    (agentView === 'scout' && isScout(a.agent_id)) ||
+    (agentView === 'read' && !isScout(a.agent_id));
+  const timer = a => `<span data-start="${escHtml(Number(a.started_at) || Date.now()/1000)}"></span>`;
+  $('agentRoster').innerHTML = roster.filter(visible).map(a => {
+    const state = !a.busy ? '' : isScout(a.agent_id) ? ' scouting' : ' reading';
+    return `<button class="agent-chip${escHtml(state)}" data-agent="${escHtml(a.agent_id)}"
+      aria-pressed="${escHtml(a.agent_id === selectedAgent)}">
+      <b>● ${escHtml(a.agent_id)}</b> ${a.busy ? timer(a) : ''}
+      <br>${escHtml(a.action)} · ${escHtml(a.busy ? a.stage : '近期 ' + a.completed_count + ' 次')}
+    </button>`;
+  }).join('') || '<span>当前没有忙碌的 Agent</span>';
+
+  function row(a, ongoing) {
+    const title = escHtml(a.target || '未命名');
+    const link = /^https?:[/][/]/i.test(a.url || '')
+      ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener noreferrer">${title} ↗</a>` : title;
+    const time = ongoing ? '进行中 · ' + timer(a) : escHtml(fmtLocalTime(a.ts));
+    const details = [a.detail];
+    if (!ongoing) details.push(a.status, (a.tokens || 0) + ' tokens', a.duration_s + 's');
+    return `<div class="agent-event">
+      <strong>${time}</strong> · ${escHtml(a.agent_id)}
+      <span class="pill">${escHtml(a.role)} · ${escHtml(a.action)}</span> ${escHtml(a.stage)}
+      <div>${link}</div><small>${escHtml(details.filter(Boolean).join(' · '))}</small>
+    </div>`;
+  }
+  const match = a => selectedAgent ? a.agent_id === selectedAgent : visible(a);
+  const rows = live.filter(match).map(a => row(a, true));
+  if (selectedAgent && !busy.has(selectedAgent)) rows.push(`<div class="agent-event"><strong>当前</strong> · ${escHtml(selectedAgent)} · <span class="pill">空闲待机</span></div>`);
+  rows.push(...timeline.filter(match).map(a => row(a, false)));
+  $('agentTimeline').innerHTML = rows.join('') || '<div class="art-empty">暂无活动记录</div>';
+  tickAgents();
+}
+
+$('agentsPanel').addEventListener('click', event => {
+  const btn = event.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.view) agentView = btn.dataset.view;
+  selectedAgent = btn.dataset.agent === selectedAgent ? '' : (btn.dataset.agent || '');
+  $('agentTimeline').scrollTop = 0;
+  renderAgents(lastStatus && lastStatus.agent_activity);
+});
 
 function setTokScope(scope) {
   tokScope = scope;
@@ -1012,6 +1907,362 @@ function setTokScope(scope) {
   $('tabTotal').classList.toggle('active', scope === 'total');
   if (lastStatus) renderTokenGauge(lastStatus);
 }
+
+function setArtTab(tab) {
+  artTab = tab;
+  $('artTabActive').classList.toggle('active', tab === 'active');
+  $('artTabRecent').classList.toggle('active', tab === 'recent');
+  $('artTabNext').classList.toggle('active', tab === 'next');
+  if (lastStatus) renderArticlesPanel(lastStatus);
+}
+
+function renderTokenRate(st) {
+  const tr = (st && st.token_rate) || {};
+  const r10 = Number(tr.tok_per_sec_10s || 0);
+  const r60 = Number(tr.tok_per_sec_60s || 0);
+  const rRun = Number(tr.latest_run_tok_per_sec || 0);
+  const rCall = Number(tr.avg_call_out_tok_per_sec || 0);
+  const live = Math.max(r10, lastInstantRate);
+
+  const badge = $('tokRateBadge');
+  badge.textContent = live > 0 ? `⚡ ${fmtRate(live)}` : `⚡ 0 tok/s`;
+  badge.classList.toggle('hot', live > 0);
+  badge.title = `近10s实时: ${fmtRate(r10)} | 轮询瞬时: ${fmtRate(lastInstantRate)} | 近60s: ${fmtRate(r60)}`;
+
+  $('rt10').textContent = fmtRate(r10);
+  $('rt60').textContent = fmtRate(r60);
+  $('rtRun').textContent = rRun > 0 ? fmtRate(rRun) : '-';
+  $('rtCall').textContent = rCall > 0 ? fmtRate(rCall) : '-';
+
+  const maxVal = Math.max(100, ...rateHistory);
+  $('rateSpark').innerHTML = rateHistory.map(v => {
+    const h = v > 0 ? Math.max(18, Math.round((v / maxVal) * 100)) : 10;
+    return `<span class="spark-bar ${v > 0 ? 'hot' : ''}" style="height:${h}%" title="${fmtRate(v)}"></span>`;
+  }).join('');
+}
+
+function stageBadgeClass(stage) {
+  if (!stage) return '';
+  if (stage.includes('解析')) return 'parse';
+  if (stage.includes('修复')) return 'repair';
+  if (stage.includes('Hook') || stage.includes('入库')) return 'hook';
+  return '';
+}
+
+function renderArticlesPanel(st) {
+  const active = (st && st.active_articles) || [];
+  const recent = (st && st.recent_articles) || [];
+  const next = (st && st.up_next_articles) || [];
+  $('cntArtActive').textContent = active.length;
+  $('cntArtRecent').textContent = recent.length;
+  $('cntArtNext').textContent = next.length;
+
+  const proc = (st && st.process) || {};
+  const phase = (st && st.phase) || 'idle';
+  if (active.length > 0) {
+    $('artPhaseHint').textContent = `${active.length} 个 Worker 正在并行阅读`;
+  } else if (proc.running && phase === 'collecting') {
+    $('artPhaseHint').textContent = '正在联网检索 / 下载新论文...';
+  } else if (proc.running) {
+    $('artPhaseHint').textContent = st.search_cooldown_seconds > 0
+      ? `轮询待机中 · 下次搜论文 ${Math.ceil(st.search_cooldown_seconds / 60)}m`
+      : '等待下一批文章入队...';
+  } else {
+    $('artPhaseHint').textContent = '后台未运行';
+  }
+
+  const box = $('articlesList');
+  const nowSec = (Date.now() + clockOffsetMs) / 1000;
+
+  if (artTab === 'active') {
+    if (!active.length) {
+      let msg = '当前没有正在读取的论文。';
+      if (proc.running && phase === 'collecting') {
+        msg = '🔍 正在联网采集 arXiv / Crossref / 研报新论文，下载完成后将自动分配给并发 Agent 阅读...';
+      } else if (next.length > 0) {
+        msg = `当前批次间隙，队列中已有 ${next.length} 篇论文待读（点击上方「排队待读」可查看）。`;
+      } else if (recent.length > 0) {
+        msg = `暂无进行中文章。最近已读完 ${recent.length} 篇（可切换「刚读完」查看成果）。`;
+      }
+      box.innerHTML = `<div class="art-empty">${escHtml(msg)}</div>`;
+      return;
+    }
+    box.innerHTML = active.map(a => {
+      const elapsed = a.started_at ? Math.max(0, Math.floor(nowSec - Number(a.started_at))) : 0;
+      const pages = (a.selected_pages && a.selected_pages.length)
+        ? `精选页 P${a.selected_pages.join(',')}`
+        : (a.page_count ? `${a.page_count}页` : '');
+      const titleHtml = a.url
+        ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title || a.work_id)}</a>`
+        : escHtml(a.title || a.work_id);
+      return `<div class="art-item live">
+        <div class="art-main">
+          <div class="art-title">${titleHtml}</div>
+          <div class="art-meta">
+            <span>${escHtml(a.worker_id || 'agent')}</span>
+            <span>${escHtml(a.source_kind || '')}</span>
+            <span>${escHtml(a.work_id || '')}</span>
+            ${pages ? `<span>${escHtml(pages)}</span>` : ''}
+            <span>已读 ${elapsed}s</span>
+          </div>
+        </div>
+        <span class="stage-tag ${stageBadgeClass(a.stage)}">${escHtml(a.stage || '处理中')}</span>
+      </div>`;
+    }).join('');
+    return;
+  }
+
+  if (artTab === 'recent') {
+    if (!recent.length) {
+      box.innerHTML = '<div class="art-empty">暂无已读完的文章记录。</div>';
+      return;
+    }
+    box.innerHTML = recent.map(a => {
+      const cls = a.status === 'DONE' ? 'done' : 'fail';
+      const titleHtml = a.url
+        ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title || a.work_id)}</a>`
+        : escHtml(a.title || a.work_id);
+      const resText = a.status === 'DONE'
+        ? `+${a.factor_count || 0} 因子 · 拦截 ${a.blocked_count || 0}`
+        : (a.error_msg || a.status);
+      return `<div class="art-item">
+        <div class="art-main">
+          <div class="art-title">${titleHtml}</div>
+          <div class="art-meta">
+            <span>${escHtml(fmtLocalTime(a.updated_at))}</span>
+            <span>${escHtml(a.work_id || '')}</span>
+            <span>${escHtml(resText)}</span>
+            ${a.tokens ? `<span>${fmtNum(a.tokens)} tok</span>` : ''}
+          </div>
+        </div>
+        <span class="stage-tag ${cls}">${escHtml(a.status)}</span>
+      </div>`;
+    }).join('');
+    return;
+  }
+
+  if (!next.length) {
+    box.innerHTML = '<div class="art-empty">当前排队队列为空（等待下轮自动检索新文章）。</div>';
+    return;
+  }
+  box.innerHTML = next.map(a => {
+    const titleHtml = a.url
+      ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title || a.work_id)}</a>`
+      : escHtml(a.title || a.work_id);
+    return `<div class="art-item">
+      <div class="art-main">
+        <div class="art-title">${titleHtml}</div>
+        <div class="art-meta">
+          <span>${escHtml(a.source_kind || '')}</span>
+          <span>${escHtml(a.work_id || '')}</span>
+          ${a.page_count ? `<span>${a.page_count}页</span>` : ''}
+        </div>
+      </div>
+      <span class="stage-tag queue">${escHtml(a.status)}</span>
+    </div>`;
+  }).join('');
+}
+
+function openFactorLib(tab = 'factors', focusFactorId = null) {
+  libState.open = true;
+  libState.selectedId = focusFactorId || libState.selectedId;
+  $('factorLibModal').classList.add('open');
+  switchLibTab(tab);
+}
+
+function closeFactorLib() {
+  libState.open = false;
+  $('factorLibModal').classList.remove('open');
+}
+
+function switchLibTab(tab) {
+  libState.tab = tab;
+  $('libTabFactors').classList.toggle('active', tab === 'factors');
+  $('libTabGaps').classList.toggle('active', tab === 'gaps');
+  $('libFactorsView').style.display = tab === 'factors' ? 'grid' : 'none';
+  $('libGapsView').style.display = tab === 'gaps' ? 'grid' : 'none';
+  $('libCatChips').style.display = tab === 'factors' ? 'flex' : 'none';
+  $('libVerifiedWrap').style.display = tab === 'factors' ? 'inline-flex' : 'none';
+  $('libPager').style.display = tab === 'factors' ? 'flex' : 'none';
+  loadLibData();
+}
+
+function onLibSearchInput() {
+  clearTimeout(libState.timer);
+  libState.timer = setTimeout(() => {
+    libState.q = ($('libSearch').value || '').trim();
+    libState.page = 1;
+    loadLibData();
+  }, 220);
+}
+
+function setLibCategory(cat) {
+  libState.category = cat;
+  libState.page = 1;
+  loadLibData();
+}
+
+function changeLibPage(delta) {
+  const maxPage = Math.max(1, Math.ceil(libState.total / libState.pageSize));
+  const next = Math.min(maxPage, Math.max(1, libState.page + delta));
+  if (next !== libState.page) {
+    libState.page = next;
+    loadLibData();
+  }
+}
+
+async function loadLibData() {
+  if (!libState.open) return;
+  try {
+    if (libState.tab === 'factors') {
+      const params = new URLSearchParams({
+        q: libState.q,
+        category: libState.category,
+        verified: $('libOnlyVerified').checked ? '1' : '',
+        page: String(libState.page),
+        page_size: String(libState.pageSize),
+      });
+      const data = await api('/api/factors?' + params.toString());
+      libState.total = data.total || 0;
+      libState.items = data.items || [];
+      $('libTotalCnt').textContent = data.all_total || 0;
+      renderLibCategoryChips(data.all_total || 0, data.category_counts || {});
+      renderLibFactorsTable();
+      const maxPage = Math.max(1, Math.ceil(libState.total / libState.pageSize));
+      $('libPagerInfo').textContent = `共 ${libState.total} 条匹配（总库 ${data.all_total || 0} 条 · 证据核验 ${data.verified_total || 0} 条） · 第 ${libState.page} / ${maxPage} 页`;
+      $('libPrevBtn').disabled = libState.page <= 1;
+      $('libNextBtn').disabled = libState.page >= maxPage;
+    } else {
+      const params = new URLSearchParams({ q: libState.q, limit: '120' });
+      const data = await api('/api/operator-gaps?' + params.toString());
+      $('libGapCnt').textContent = data.total || 0;
+      renderLibGaps(data);
+    }
+  } catch (e) {
+    showToast('加载因子库失败: ' + e.message, false);
+  }
+}
+
+function renderLibCategoryChips(allTotal, counts) {
+  const chips = [
+    `<span class="cat-chip ${!libState.category ? 'active' : ''}" onclick="setLibCategory('')">全部 (${allTotal})</span>`
+  ];
+  for (const c of CATS) {
+    const cnt = counts[c] || 0;
+    chips.push(`<span class="cat-chip ${libState.category === c ? 'active' : ''}" onclick="setLibCategory('${c}')">${c} (${cnt})</span>`);
+  }
+  $('libCatChips').innerHTML = chips.join('');
+}
+
+function renderLibFactorsTable() {
+  const body = $('libFactorsBody');
+  if (!libState.items.length) {
+    body.innerHTML = '<tr><td colspan="5" style="color:var(--muted);padding:18px;text-align:center;">未找到匹配的因子</td></tr>';
+    $('libFactorDetail').innerHTML = '<div class="art-empty">暂无可显示的因子详情。</div>';
+    return;
+  }
+  let chosen = libState.items.find(x => x.factor_id === libState.selectedId) || libState.items[0];
+  libState.selectedId = chosen.factor_id;
+
+  body.innerHTML = libState.items.map(f => `
+    <tr class="${f.factor_id === libState.selectedId ? 'sel' : ''}" onclick="selectLibFactor('${escHtml(f.factor_id)}')">
+      <td class="mono" style="white-space:nowrap;color:var(--muted)">${escHtml(fmtLocalTime(f.created_at))}</td>
+      <td><div style="font-weight:500;">${escHtml(f.name_cn)}</div><div style="font-size:11px;color:var(--muted);font-family:var(--mono);">${escHtml(f.name_en || f.factor_id)}</div></td>
+      <td class="mono" style="white-space:nowrap;">${escHtml(f.category)} · ${escHtml(f.frequency)}</td>
+      <td class="expr">${escHtml(f.formula_expr)}</td>
+      <td class="mono">${f.evidence_verified ? '✓' : '-'}</td>
+    </tr>`).join('');
+  renderLibFactorDetail(chosen);
+}
+
+function selectLibFactor(fid) {
+  libState.selectedId = fid;
+  renderLibFactorsTable();
+}
+
+function copyDslExpr(fid) {
+  const f = libState.items.find(x => x.factor_id === fid);
+  if (!f) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(f.formula_expr || '').then(() => showToast('已复制标准 DSL 表达式到剪贴板', true));
+  }
+}
+
+function renderLibFactorDetail(f) {
+  const meta = f.meta || {};
+  const ir = f.ir || {};
+  const evText = ir.evidence_snippet || meta.evidence_snippet || '';
+  const defPage = ir.definition_page || meta.definition_page || '';
+  const paperUrl = f.article_url || meta.source_url || '';
+  const paperTitle = f.article_title || meta.source_name || f.work_id;
+  const metaOrder = [
+    ['factor_id', '因子 ID'], ['name_cn', '中文名'], ['name_en', '英文名'],
+    ['category', '大类'], ['subcategory', '子类'], ['trust_tier', '信任分级'],
+    ['frequency', '频率'], ['universe', '股票池'], ['direction', '方向'],
+    ['window', '回看窗口'], ['parameters', '参数'], ['required_fields', '依赖字段'],
+    ['operators_used', '使用算子'], ['source_name', '来源名称'], ['work_id', '文献编号'],
+    ['description', '经济逻辑说明'], ['version', '版本'], ['created_at', '入库时间'],
+  ];
+  const kvHtml = metaOrder.map(([k, label]) => {
+    let v = meta[k];
+    if (v === undefined || v === null || v === '') v = f[k];
+    if (v === undefined || v === null || v === '') v = ir[k];
+    if (Array.isArray(v)) v = v.join(', ');
+    else if (v && typeof v === 'object') v = JSON.stringify(v);
+    if (k === 'created_at') v = fmtLocalTime(v);
+    if (v === undefined || v === null || v === '') return '';
+    return `<div class="dk">${escHtml(label)}</div><div class="dv">${escHtml(v)}</div>`;
+  }).filter(Boolean).join('');
+
+  $('libFactorDetail').innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+      <div>
+        <div style="font-size:15px;font-weight:600;">${escHtml(f.name_cn)}</div>
+        <div style="font-size:12px;color:var(--muted);font-family:var(--mono);margin-top:2px;">${escHtml(f.factor_id)} · ${escHtml(f.trust_tier || 'C')}级 · ${f.evidence_verified ? '✓ 证据核验通过' : '未核验'}</div>
+      </div>
+      <button type="button" style="padding:4px 10px;font-size:12px;" onclick="copyDslExpr('${escHtml(f.factor_id)}')">📋 复制 DSL</button>
+    </div>
+    <div class="dsl-box">${escHtml(f.formula_expr)}</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">
+      来源论文：${paperUrl ? `<a href="${escHtml(paperUrl)}" target="_blank" rel="noopener" style="color:#93c5fd;">${escHtml(paperTitle)}</a>` : escHtml(paperTitle)}
+      ${defPage ? ` (P${escHtml(defPage)})` : ''}
+    </div>
+    ${evText ? `<div class="ev-box"><strong>原文定义证据${defPage ? ` (P${escHtml(defPage)})` : ''}：</strong><br/>${escHtml(evText)}</div>` : ''}
+    <div class="detail-kv">${kvHtml}</div>
+  `;
+}
+
+function renderLibGaps(data) {
+  const sum = data.summary || [];
+  $('libGapsSummaryBody').innerHTML = sum.map(g => `
+    <tr>
+      <td class="mono" style="color:#fcd34d;font-weight:600;">${escHtml(g.operator_name)}</td>
+      <td class="mono">${g.count}</td>
+      <td class="expr">${escHtml(g.suggested_signature || '-')}</td>
+      <td class="mono" style="color:var(--muted);">${escHtml(g.required_fields || '-')}</td>
+    </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">暂无算子缺口</td></tr>';
+
+  const items = data.items || [];
+  $('libGapsDetailList').innerHTML = items.map(it => `
+    <div class="art-item">
+      <div class="art-main">
+        <div class="art-title"><span style="color:#fcd34d;font-family:var(--mono);">${escHtml(it.operator_name)}</span> · ${escHtml(it.factor_name || '-')}</div>
+        <div class="expr" style="margin-top:4px;">${escHtml(it.formula_expr || '')}</div>
+        <div class="art-meta">
+          <span>${escHtml(fmtLocalTime(it.created_at))}</span>
+          <span>${escHtml(it.work_id || '')} ${escHtml(it.page_ref || '')}</span>
+          <span>${escHtml(it.notes || '')}</span>
+        </div>
+      </div>
+    </div>`).join('') || '<div class="art-empty">暂无明细记录</div>';
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (libState.open) closeFactorLib();
+    if ($('scoutModal').classList.contains('open')) closeScoutModal();
+  }
+});
 
 function renderTimeGauge(st) {
   const proc = (st && st.process) || {};
@@ -1049,18 +2300,23 @@ function renderTimeGauge(st) {
     $('timeRemain').textContent = '剩余 --:--:--';
   }
 
-  // Concurrency visual strip (explicitly shows 2 DSH vs 50 API!)
+  // Concurrency visual strip (strictly splits total pool into X scouts + (W - X) readers)
   const wActive = proc.running ? Number(proc.workers || 0) : 0;
   const eng = proc.engine || $('engine').value || 'DSH';
   const wMax = proc.max_engine_workers || (eng === 'DSH' ? 2 : 50);
-  const modeHint = eng === 'DSH' ? 'DSH无头上限2，切API可开50' : 'API高并发模式';
+  const poolW = proc.running ? wActive : Math.max(1, Math.min(wMax, Number($('workers').value) || wMax));
+  const spPool = splitPool(poolW, scoutWorkersConfigured);
   $('workerSummary').innerHTML = proc.running
-    ? `当前活跃并发: <strong style="color:var(--text)">${wActive} 个 ${eng} Agent</strong>（${modeHint}）`
-    : `当前未运行（已选 ${eng} 引擎，上限 ${wMax} 并发）`;
+    ? `总池 <strong style="color:var(--text)">${poolW} 个 ${eng} Agent</strong>（<span style="color:#7dd3fc">${spPool.scouts} 找论文</span> + <span style="color:#86efac">${spPool.readers} 读论文</span>）`
+    : `未运行 · 已配 <strong style="color:var(--text)">${poolW} 个 ${eng} Agent</strong>（${spPool.scouts} 找论文 + ${spPool.readers} 读论文）`;
   const dotsTotal = Math.min(50, wMax);
   let html = '';
   for (let i = 0; i < dotsTotal; i++) {
-    html += `<i class="w-dot ${i < wActive ? 'on' : 'cap'}"></i>`;
+    let cls = 'cap';
+    if (proc.running && i < poolW) {
+      cls = i < spPool.scouts ? 'scout' : 'on';
+    }
+    html += `<i class="w-dot ${cls}"></i>`;
   }
   $('workerDots').innerHTML = html;
 }
@@ -1191,6 +2447,8 @@ function gatherPayload() {
       max_backlog: Number($('max_backlog').value),
       report_downloads: Number($('report_downloads').value),
       report_hour: Number($('report_hour').value),
+      continuous_search: !!$('continuous_search').checked,
+      scout_workers: scoutWorkersConfigured,
     },
     console_defaults: {
       engine: $('engine').value,
@@ -1224,6 +2482,9 @@ async function loadConfig() {
   $('max_backlog').value = cfg.scheduler.max_backlog;
   $('report_downloads').value = cfg.scheduler.report_downloads;
   $('report_hour').value = cfg.scheduler.report_hour;
+  $('continuous_search').checked = !!cfg.scheduler.continuous_search;
+  scoutWorkersConfigured = Number(cfg.scheduler.scout_workers || 5);
+  $('btnScoutCnt').textContent = `(${scoutWorkersConfigured})`;
   $('engine').value = cfg.console_defaults.engine;
   $('workers').value = cfg.console_defaults.workers;
   $('limit').value = cfg.console_defaults.limit;
@@ -1320,18 +2581,33 @@ async function refreshStatus() {
     if (st.process && st.process.server_now) {
       clockOffsetMs = Number(st.process.server_now) * 1000 - Date.now();
     }
+    const nowPollMs = Date.now();
     const curTotalTok = Number((st.spend && st.spend.tokens) || 0);
-    if (lastTotalTokensSeen !== null && curTotalTok > lastTotalTokensSeen) {
-      const diff = curTotalTok - lastTotalTokensSeen;
-      const pill = $('tokDeltaPill');
-      pill.textContent = `+${fmtNum(diff)} tok`;
-      pill.classList.add('show');
-      setTimeout(() => pill.classList.remove('show'), 4000);
+    if (lastTotalTokensSeen !== null && lastStatusPollMs > 0) {
+      const dtSec = Math.max(0.5, (nowPollMs - lastStatusPollMs) / 1000);
+      const diff = Math.max(0, curTotalTok - lastTotalTokensSeen);
+      lastInstantRate = diff / dtSec;
+      if (diff > 0) {
+        const pill = $('tokDeltaPill');
+        pill.textContent = `+${fmtNum(diff)} tok`;
+        pill.classList.add('show');
+        setTimeout(() => pill.classList.remove('show'), 4000);
+      }
+    } else {
+      lastInstantRate = 0;
     }
     lastTotalTokensSeen = curTotalTok;
+    lastStatusPollMs = nowPollMs;
+
+    const sampleRate = Math.max(Number((st.token_rate && st.token_rate.tok_per_sec_10s) || 0), lastInstantRate);
+    rateHistory.push(sampleRate);
+    if (rateHistory.length > 20) rateHistory.shift();
 
     renderTimeGauge(st);
     renderTokenGauge(st);
+    renderTokenRate(st);
+    renderAgents(st.agent_activity);
+    renderArticlesPanel(st);
 
     const proc = st.process || {};
     const badge = $('statusBadge');
@@ -1366,6 +2642,9 @@ async function refreshStatus() {
 
     const cnt = st.counts || {};
     $('kpiFactors').textContent = `${cnt.factors || 0} 条`;
+    $('btnLibCnt').textContent = `(${cnt.factors || 0})`;
+    $('libTotalCnt').textContent = cnt.factors || 0;
+    $('libGapCnt').textContent = cnt.operator_gaps || 0;
     $('kpiVerified').textContent = `证据核验 ${cnt.verified || 0}`;
     $('kpiGaps').textContent = `算子缺口 ${cnt.operator_gaps || 0}`;
 
@@ -1402,11 +2681,11 @@ async function refreshStatus() {
       </tr>`).join('') || '<tr><td colspan="9" style="color:var(--muted)">暂无记录</td></tr>';
 
     $('factorsBody').innerHTML = (st.recent_factors || []).map(f => `
-      <tr>
-        <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${f.created_at || ''}">${fmtLocalTime(f.created_at)}</td>
-        <td>${f.name_cn}</td>
-        <td class="mono">${f.category} · ${f.frequency}</td>
-        <td class="expr">${f.formula_expr}</td>
+      <tr style="cursor:pointer;" onclick="openFactorLib('factors', '${escHtml(f.factor_id)}')" title="点击在因子库中查看完整 18 字段详情">
+        <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${escHtml(f.created_at || '')}">${escHtml(fmtLocalTime(f.created_at))}</td>
+        <td>${escHtml(f.name_cn)}</td>
+        <td class="mono">${escHtml(f.category)} · ${escHtml(f.frequency)}</td>
+        <td class="expr">${escHtml(f.formula_expr)}</td>
         <td class="mono">${f.evidence_verified ? '✓' : '-'}</td>
       </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">暂无入库因子</td></tr>';
   } catch (e) {
@@ -1416,7 +2695,15 @@ async function refreshStatus() {
 
 loadConfig().then(refreshStatus);
 setInterval(refreshStatus, 3000);
-setInterval(() => { if (lastStatus) renderTimeGauge(lastStatus); }, 1000);
+setInterval(() => {
+  if (lastStatus) {
+    tickAgents();
+    renderTimeGauge(lastStatus);
+    if (artTab === 'active' && lastStatus.active_articles && lastStatus.active_articles.length) {
+      renderArticlesPanel(lastStatus);
+    }
+  }
+}, 1000);
 </script>
 </body>
 </html>
@@ -1466,12 +2753,30 @@ def make_handler(
             return obj
 
         def do_GET(self) -> None:
-            path = urlparse(self.path).path
+            parsed_url = urlparse(self.path)
+            path = parsed_url.path
+            qs = parse_qs(parsed_url.query)
             if path in ("/", "/index.html"):
                 self._send_html(INDEX_HTML)
                 return
             if path == "/api/config":
                 self._send_json(read_safe_settings(config_path, example_path))
+                return
+            if path == "/api/agents":
+                try:
+                    status = json.loads((runs_dir / "status.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    status = {}
+                safe_cfg = read_safe_settings(config_path, example_path)
+                pinfo = proc_mgr.info()
+                pool_total = int(pinfo.get("workers") or 0) if pinfo.get("running") else int(safe_cfg["console_defaults"]["workers"])
+                sw = safe_cfg["scheduler"]["scout_workers"]
+                self._send_json(
+                    collect_agent_activity(
+                        db_path, runs_dir, status, pinfo,
+                        scout_workers=sw, total_workers=max(1, min(50, pool_total)),
+                    )
+                )
                 return
             if path == "/api/status":
                 self._send_json(
@@ -1486,6 +2791,44 @@ def make_handler(
                 return
             if path == "/api/logs":
                 self._send_json({"logs": proc_mgr.tail_logs(100)})
+                return
+            if path == "/api/factors":
+                self._send_json(
+                    query_factors_library(
+                        db_path,
+                        q=(qs.get("q") or [""])[0],
+                        category=(qs.get("category") or [""])[0],
+                        verified=(qs.get("verified") or [""])[0],
+                        page=int((qs.get("page") or ["1"])[0] or "1"),
+                        page_size=int((qs.get("page_size") or ["25"])[0] or "25"),
+                    )
+                )
+                return
+            if path == "/api/operator-gaps":
+                self._send_json(
+                    query_operator_gaps(
+                        db_path,
+                        q=(qs.get("q") or [""])[0],
+                        limit=int((qs.get("limit") or ["100"])[0] or "100"),
+                    )
+                )
+                return
+            if path == "/api/download/factors.csv":
+                csv_path = output_dir / "factors_meta.csv"
+                if (not csv_path.is_file()) and db_path.is_file():
+                    with StateStore(db_path) as store:
+                        hook_export_outputs(store, output_dir)
+                if not csv_path.is_file():
+                    self._send_json({"error": "尚无可导出的因子库 CSV"}, HTTPStatus.NOT_FOUND)
+                    return
+                raw = csv_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="factors_meta.csv"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
                 return
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 

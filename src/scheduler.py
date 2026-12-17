@@ -1,14 +1,17 @@
 """Restartable scheduler for the paper miner. One writer per state directory."""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
 from . import PACKAGE_ROOT
+from .activity import AgentActivityTracker
 from .crossref import ingest_crossref, ingest_bibtex
 from .reports_feed import refresh
 from .dashboard import render
@@ -22,7 +25,16 @@ def write(path, data):
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(data if isinstance(data, str) else json.dumps(
         data, ensure_ascii=False, indent=2), encoding='utf8')
-    tmp.replace(path)
+    for attempt in range(3):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 2:
+                if path.name in ('status.json', 'dashboard.html'):
+                    return
+                raise
+            time.sleep(0.02)
 
 
 @contextmanager
@@ -77,31 +89,92 @@ def daily(store, folder, hour, now):
           f'- DSH 会话累计 {totals["dsh_tokens"]:,} tokens，历史字节估算 {totals["legacy_estimate"]:,}，缺用量 {totals["unavailable"]} 次。累计估算 ¥{totals["rmb"]:.4f}。以上为候选，不代表回测结果。\n')
 
 
+def split_agent_pool(total_workers: int, scout_workers: int = 5) -> tuple[int, int]:
+    """Partition total_workers into (scout_count, reader_count) so scout + reader == total_workers (for total >= 2)."""
+    total = max(1, min(50, int(total_workers or 1)))
+    if total == 1:
+        return 1, 1
+    max_scouts = min(20, total - 1)
+    scouts = max(1, min(max_scouts, int(scout_workers or 1)))
+    readers = total - scouts
+    return scouts, readers
+
+
+def build_scout_ids(scout_workers: int = 5) -> list[str]:
+    """Return active scout agent IDs for a configured scout_workers count (1..20)."""
+    n = max(1, min(20, int(scout_workers or 5)))
+    if n == 1:
+        return ["scout-arxiv"]
+    if n == 2:
+        return ["scout-arxiv", "scout-crossref-1"]
+    if n == 3:
+        return ["scout-arxiv", "scout-crossref-1", "scout-eastmoney"]
+    if n == 4:
+        return ["scout-arxiv", "scout-crossref-1", "scout-crossref-2", "scout-eastmoney"]
+    return ["scout-arxiv", "scout-eastmoney", "scout-local"] + [
+        f"scout-crossref-{i}" for i in range(1, n - 2)
+    ]
+
+
 class Scheduler:
-    def __init__(self, runner, folder, settings, offline=False, inbox=None):
+    def __init__(self, runner, folder, settings, offline=False, inbox=None, config_path=None):
         self.collect_only = False
         self.runner = runner
+        self.total_workers = max(1, min(50, int(getattr(runner, "max_workers", 1) or 1)))
+        self.activity = getattr(runner, "activity", None) or AgentActivityTracker(folder)
         self.runner.stop_file = folder / 'STOP'
         self.store = runner.store
         self.folder = folder
         self.settings = settings
         self.offline = offline
         self.inbox = inbox or PACKAGE_ROOT / 'inbox'
+        self.config_path = Path(config_path) if config_path else None
         self.cursor = folder / 'schedule.json'
         self.state = json.loads(self.cursor.read_text('utf8')) if self.cursor.exists() else {}
         self.retry_after = 600
         self.errors = {}
         self.result = {}
+        self._lock = threading.Lock()
+        self._effective_scouts = 1
+        self._apply_worker_split()
+
+    def _apply_worker_split(self):
+        scouts, readers = split_agent_pool(self.total_workers, self.settings.get("scout_workers", 5))
+        self._effective_scouts = scouts
+        self.runner.max_workers = readers
+
+    def _reload_live_settings(self):
+        if self.config_path and self.config_path.is_file():
+            with suppress(Exception):
+                raw = json.loads(self.config_path.read_text(encoding='utf-8'))
+                sched = raw.get('scheduler') or {}
+                for key in (
+                    'scout_workers', 'continuous_search', 'search_hours', 'search_results',
+                    'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
+                    'daily_rmb', 'daily_tokens',
+                ):
+                    if key in sched:
+                        self.settings[key] = sched[key]
+                bud = raw.get('budget') or {}
+                for key in ('max_cost_rmb', 'max_total_tokens'):
+                    if key in bud:
+                        self.runner.config.setdefault('budget', {})[key] = bud[key]
+                        self.runner.budget[key] = bud[key]
+        self._apply_worker_split()
 
     def status(self, phase, **extra):
         now = datetime.now().astimezone()
         with self.store.transaction() as db:
             candidates, verified = db.execute(
                 "SELECT count(*), coalesce(sum(evidence_verified),0) FROM factors").fetchone()
+        with self._lock:
+            res_copy = dict(self.result)
+            err_copy = dict(self.errors)
+            next_search = self.state.get('next_search')
         snapshot = dict(candidates=candidates, verified=verified, updated=now.isoformat(timespec='seconds'), phase=phase, model=self.runner.client.model,
-                        pid=os.getpid(), sources=self.result, errors=self.errors,
+                        pid=os.getpid(), sources=res_copy, errors=err_copy,
                         materials=sources(self.store), queue=self.store.article_status_counts(), spend=usage(self.store),
-                        next_search=self.state.get('next_search'), **extra)
+                        next_search=next_search, **extra)
         write(self.folder / 'status.json', snapshot)
         write(self.folder / 'dashboard.html', render(snapshot))
         return snapshot
@@ -113,75 +186,250 @@ class Scheduler:
 
     def attempt(self, name, action):
         try:
-            self.result[name] = action()
+            out = action()
+            with self._lock:
+                self.result[name] = out
             return True
         except InterruptedError:
             raise
         except Exception as exc:
-            if getattr(exc, 'code', None) == 429:
-                seconds = (getattr(exc, 'headers', None) or {}).get('Retry-After', '')
-                self.retry_after = max(1800, int(seconds) if seconds.isdigit() else 0)
-            self.errors[name] = type(exc).__name__ + str(getattr(exc, 'code', ''))
+            with self._lock:
+                if getattr(exc, 'code', None) == 429:
+                    seconds = (getattr(exc, 'headers', None) or {}).get('Retry-After', '')
+                    self.retry_after = max(1800, int(seconds) if seconds.isdigit() else 0)
+                self.errors[name] = type(exc).__name__ + str(getattr(exc, 'code', ''))
             return False
+
+    def _scout_step(self, name, action, detail="", *, agent_id="scout-local"):
+        targets = {
+            "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
+            "eastmoney": "扫描东方财富研报", "catalog": "检索文献目录",
+            "latest": "arXiv 最新论文", "history": "arXiv 历史论文",
+            "crossref": "Crossref 通道 1",
+        }
+        target_label = targets.get(name)
+        if not target_label:
+            if name.startswith("crossref_"):
+                target_label = f"Crossref 通道 {name.split('_', 1)[1]}"
+            else:
+                target_label = name
+        fields = dict(role="联网采集", stage=name, target=target_label,
+                      action="扫描收件箱" if name == "inbox" else "在网上找文章")
+        started = time.monotonic()
+        ok = False
+        with suppress(Exception):
+            self.activity.set_live(agent_id, **fields, detail=detail)
+        try:
+            ok = self.attempt(name, action)
+            return ok
+        finally:
+            elapsed = time.monotonic() - started
+            with suppress(Exception):
+                self.activity.clear_live(agent_id)
+            with suppress(Exception):
+                with self._lock:
+                    result = self.result.get(name) or {}
+                    err_msg = self.errors.get(name, "采集中断")
+                if not ok or name != "inbox" or result.get("added") or elapsed >= 1:
+                    labels = {
+                        "added": "新增", "received": "返回", "downloaded": "下载",
+                        "downloaded_pdf": "下载 PDF", "skipped": "跳过", "indexed": "索引",
+                        "matched": "匹配", "failed": "失败", "checked": "检查",
+                        "unresolved": "未解析", "usable": "可用", "summary_cards": "摘要卡",
+                        "fallback_abstract": "回退摘要", "review": "待审核",
+                    }
+                    summary = " · ".join(f"{label} {result[k]} 篇"
+                                         for k, label in labels.items() if k in result)
+                    if not ok:
+                        summary = err_msg
+                    self.activity.record_event(
+                        agent_id, **fields, status="ok" if ok else "error",
+                        detail=" · ".join(filter(None, [detail, summary])), duration_s=elapsed,
+                    )
 
     def collect(self):
         cfg = self.settings
         s = self.state
         ing = self.runner.config['ingest']
-        self.attempt('inbox', lambda: ingest_inbox(self.store, self.inbox))
-        if not self.offline and time.time() >= s.get('next_bib',0):
-            if not self.attempt('scholar_bib', lambda: ingest_bibtex(
-                    self.store, self.folder / 'downloads/crossref', self.inbox)):
-                s['next_bib'] = time.time() + self.retry_after
-                write(self.cursor, s)
-        if self.offline or time.time() < s.get('next_search', 0):
+        now = time.time()
+        counts = self.store.article_status_counts()
+        pending = sum(counts.get(x, 0) for x in ('READY', 'PENDING'))
+        continuous = bool(cfg.get('continuous_search', False))
+
+        def _run_local():
+            self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id='scout-local')
+            if not self.offline and time.time() >= s.get('next_bib', 0):
+                if not self._scout_step(
+                    'scholar_bib',
+                    lambda: ingest_bibtex(self.store, self.folder / 'downloads/crossref', self.inbox),
+                    agent_id='scout-local',
+                ):
+                    with self._lock:
+                        s['next_bib'] = time.time() + self.retry_after
+                        write(self.cursor, s)
+
+        search_due = now >= s.get('next_search', 0)
+        refill_due = (
+            continuous
+            and pending == 0
+            and now >= s.get('min_next_search', 0)
+        )
+        if self.offline or (not search_due and not refill_due):
+            _run_local()
             return
 
-        counts = self.store.article_status_counts()
-        if sum(counts.get(x, 0) for x in ('READY','PENDING')) >= cfg['max_backlog']:
+        if pending >= cfg['max_backlog']:
+            _run_local()
             return
-        if cfg.get('report_index') and time.time() >= s.get('next_reports', 0):
-            updated = self.attempt('eastmoney', lambda: refresh(
-                self.store, self.folder / 'downloads/eastmoney', cfg))
-            s['next_reports'] = time.time() + (cfg['search_hours'] * 3600 if updated else self.retry_after)
-        catalog = PACKAGE_ROOT.parent / 'factor-flow-benchmark/datasets/literature_catalog.json'
-        if catalog.exists() and cfg.get('catalog', False):
-            self.attempt('catalog', lambda: ingest_catalog_seeds(
-                self.store, catalog, self.folder / 'downloads/catalog'))
+
         keys = ing['arxiv_keywords']
         count = cfg['search_results']
         n = count - count // 2
-        def search(keywords, offset, size):
-            return ingest_arxiv(self.store, self.folder / 'downloads/arxiv',
-                                categories=ing['arxiv_categories'], keywords=keywords,
-                                start=offset, max_results=size, on_progress=self.progress)
-        self.progress()
-        ok = self.attempt('latest', lambda: search(keys, 0, n))
-        if ok and count > n and cfg['history_pages']:
-            # Independent offsets for each keyword, including the first page.
-            keyword = keys[s.get('keyword', 0) % len(keys)]
-            offsets = s.setdefault('offsets', {})
-            offset = offsets.get(keyword, 0)
-            time.sleep(6.0)
+        self._apply_worker_split()
+        scout_workers = self._effective_scouts
+        scout_ids = build_scout_ids(scout_workers)
+        local_agent = 'scout-local' if 'scout-local' in scout_ids else scout_ids[0]
+        em_agent = 'scout-eastmoney' if 'scout-eastmoney' in scout_ids else scout_ids[0]
+        cr_agents = [sid for sid in scout_ids if sid.startswith('scout-crossref-')]
+        arxiv_ok_holder = [True]
+
+        def _run_local_assigned():
+            self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id=local_agent)
+            if not self.offline and time.time() >= s.get('next_bib', 0):
+                if not self._scout_step(
+                    'scholar_bib',
+                    lambda: ingest_bibtex(self.store, self.folder / 'downloads/crossref', self.inbox),
+                    agent_id=local_agent,
+                ):
+                    with self._lock:
+                        s['next_bib'] = time.time() + self.retry_after
+                        write(self.cursor, s)
+
+        def _run_eastmoney():
+            if cfg.get('report_index') and time.time() >= s.get('next_reports', 0):
+                updated = self._scout_step(
+                    'eastmoney',
+                    lambda: refresh(self.store, self.folder / 'downloads/eastmoney', cfg),
+                    agent_id=em_agent,
+                )
+                with self._lock:
+                    s['next_reports'] = time.time() + (cfg['search_hours'] * 3600 if updated else self.retry_after)
+            catalog = PACKAGE_ROOT.parent / 'factor-flow-benchmark/datasets/literature_catalog.json'
+            if catalog.exists() and cfg.get('catalog', False):
+                self._scout_step(
+                    'catalog',
+                    lambda: ingest_catalog_seeds(self.store, catalog, self.folder / 'downloads/catalog'),
+                    agent_id=local_agent,
+                )
+
+        def _run_arxiv():
+            if time.time() < s.get('rate_limited_until', 0):
+                return
+            def search(keywords, offset, size):
+                return ingest_arxiv(self.store, self.folder / 'downloads/arxiv',
+                                    categories=ing['arxiv_categories'], keywords=keywords,
+                                    start=offset, max_results=size, on_progress=self.progress)
             self.progress()
-            ok = self.attempt('history', lambda: search([keyword], offset, count - n))
-            if ok:
-                more = self.result['history']['received'] == count - n
-                offsets[keyword] = ((offset + count - n) % ((count - n) * cfg['history_pages'])
-                                    if more else 0)
-                s['keyword'] = (s.get('keyword', 0) + 1) % len(keys)
-        if cfg.get('crossref_results') and time.time() >= s.get('next_crossref', 0):
-            self.progress()
-            pos = s.get('crossref_keyword', 0) % len(keys)
-            good = self.attempt('crossref', lambda: ingest_crossref(
-                self.store, self.folder / 'downloads/crossref', keys[pos], cfg['crossref_results']))
-            if good:
-                s['crossref_keyword'] = pos + 1
-            s['next_crossref'] = time.time() + (cfg['search_hours'] * 3600 if good else self.retry_after)
-        s['next_search'] = time.time() + (cfg['search_hours'] * 3600 if ok else self.retry_after)
-        write(self.cursor, s)
+            ok = True
+            need_latest = (not continuous) or (time.time() >= s.get('next_latest', 0))
+            if need_latest:
+                ok = self._scout_step(
+                    'latest',
+                    lambda: search(keys, 0, n),
+                    ", ".join(keys[:4]) + ("..." if len(keys) > 4 else ""),
+                    agent_id='scout-arxiv',
+                )
+                if ok:
+                    with self._lock:
+                        s['next_latest'] = time.time() + cfg['search_hours'] * 3600
+            if ok and count > n and cfg['history_pages']:
+                with self._lock:
+                    keyword = keys[s.get('keyword', 0) % len(keys)]
+                    offsets = s.setdefault('offsets', {})
+                    offset = offsets.get(keyword, 0)
+                if need_latest:
+                    time.sleep(6.0)
+                self.progress()
+                ok = self._scout_step(
+                    'history',
+                    lambda: search([keyword], offset, count - n),
+                    f"{keyword} · 偏移 {offset}",
+                    agent_id='scout-arxiv',
+                )
+                if ok:
+                    with self._lock:
+                        more = self.result['history']['received'] == count - n
+                        offsets[keyword] = ((offset + count - n) % ((count - n) * cfg['history_pages'])
+                                            if more else 0)
+                        s['keyword'] = (s.get('keyword', 0) + 1) % len(keys)
+            arxiv_ok_holder[0] = ok
+            if not ok:
+                with self._lock:
+                    if '429' in str(self.errors.get('latest', '')) or '429' in str(self.errors.get('history', '')):
+                        s['rate_limited_until'] = time.time() + self.retry_after
+
+        crossref_due = bool(cfg.get('crossref_results')) and (
+            time.time() >= s.get('next_crossref', 0) or refill_due
+        )
+        cr_jobs: list[tuple[str, str, str, int]] = []
+        if crossref_due and keys:
+            active_cr_agents = cr_agents if cr_agents else ['scout-arxiv']
+            if (not continuous) and len(active_cr_agents) > 1 and scout_workers <= 5:
+                active_cr_agents = active_cr_agents[:1]
+            with self._lock:
+                cr_offsets = s.setdefault('crossref_offsets', {})
+                pos = int(s.get('crossref_keyword', 0))
+                cr_rows = int(cfg['crossref_results'])
+                max_cr_offset = cr_rows * max(1, int(cfg.get('history_pages', 5)))
+                for idx, ag_id in enumerate(active_cr_agents):
+                    kw = keys[(pos + idx) % len(keys)]
+                    off = int(cr_offsets.get(kw, 0))
+                    cr_offsets[kw] = (off + cr_rows) % max_cr_offset if max_cr_offset > cr_rows else 0
+                    step_name = 'crossref' if idx == 0 else f'crossref_{idx + 1}'
+                    cr_jobs.append((step_name, ag_id, kw, off))
+                s['crossref_keyword'] = (pos + len(active_cr_agents)) % len(keys)
+
+        cr_ok: list[bool] = [True] * max(1, len(cr_jobs))
+
+        def _make_cr_task(idx: int, step_name: str, ag_id: str, kw: str, off: int):
+            def _run():
+                self.progress()
+                detail = f"{kw} · 偏移 {off}" if off else kw
+                cr_ok[idx] = self._scout_step(
+                    step_name,
+                    lambda: ingest_crossref(
+                        self.store, self.folder / 'downloads/crossref', kw, cfg['crossref_results'], offset=off
+                    ) if off else ingest_crossref(
+                        self.store, self.folder / 'downloads/crossref', kw, cfg['crossref_results']
+                    ),
+                    detail,
+                    agent_id=ag_id,
+                )
+            return _run
+
+        tasks = [_run_local_assigned, _run_eastmoney, _run_arxiv] + [
+            _make_cr_task(i, sn, aid, kw, off) for i, (sn, aid, kw, off) in enumerate(cr_jobs)
+        ]
+        if scout_workers == 1:
+            for fn in tasks:
+                fn()
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tasks), scout_workers)) as pool:
+                futs = [pool.submit(fn) for fn in tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+        with self._lock:
+            if crossref_due:
+                good_cr = all(cr_ok)
+                s['next_crossref'] = time.time() + (cfg['search_hours'] * 3600 if good_cr else self.retry_after)
+            ok_all = arxiv_ok_holder[0]
+            s['next_search'] = time.time() + (cfg['search_hours'] * 3600 if ok_all else self.retry_after)
+            s['min_next_search'] = time.time() + 15.0
+            write(self.cursor, s)
 
     def cycle(self, limit):
+        self._reload_live_settings()
         self.retry_after = 600
         self.errors.clear()
         for channel in ("fxbaogao","hibor","eastmoney","yanbaocool","robo","wind",
@@ -265,7 +513,10 @@ def serve(args, config):
             client = OpenAICompatClient.from_config(config, args.preset)
         runner = FactorMiningRunner(store=store, config=config, client=client,
                                     cache_dir=args.cache, output_dir=args.output, max_workers=workers)
-        job = Scheduler(runner, folder, cfg, args.offline or args.mock)
+        job = Scheduler(
+            runner, folder, cfg, args.offline or args.mock,
+            config_path=getattr(args, 'config', None) or (PACKAGE_ROOT / 'config.json'),
+        )
         job.collect_only = args.collect_only
         duration_min = float(getattr(args, "duration_minutes", 0.0) or 0.0)
         deadline = (time.monotonic() + duration_min * 60.0) if duration_min > 0 else None
@@ -291,7 +542,14 @@ def serve(args, config):
                 return 0
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            end = time.monotonic() + args.interval
+            q_counts = store.article_status_counts()
+            pending_left = sum(q_counts.get(k, 0) for k in ('READY', 'PENDING'))
+            wait_sec = args.interval
+            if pending_left > 0:
+                wait_sec = min(wait_sec, 8)
+            elif cfg.get('continuous_search') and state['phase'] not in ('daily_pause', 'budget_pause', 'dsh_pause'):
+                wait_sec = min(wait_sec, 15)
+            end = time.monotonic() + wait_sec
             if deadline is not None:
                 end = min(end, deadline)
             while time.monotonic() < end and not (folder / 'STOP').exists():

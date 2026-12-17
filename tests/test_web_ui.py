@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -35,7 +38,73 @@ class TestWebConsole(unittest.TestCase):
         with StateStore(self.db_path) as store:
             store.upsert_article(
                 article_id="art_demo", work_id="arXiv:2612.00001", source_kind="arxiv",
-                title="Demo Paper", status="DONE",
+                title="Demo Momentum Paper", url="https://arxiv.org/abs/2612.00001", status="DONE",
+            )
+            store.upsert_article(
+                article_id="art_next", work_id="arXiv:2612.00002", source_kind="arxiv",
+                title="Queued Volatility Paper", url="https://arxiv.org/abs/2612.00002", status="READY",
+            )
+            store.insert_factor(
+                factor_id="demo_mom_20",
+                canonical_hash="hash_demo_1",
+                article_id="art_demo",
+                work_id="arXiv:2612.00001",
+                meta={
+                    "factor_id": "demo_mom_20",
+                    "name_cn": "20日动量因子",
+                    "name_en": "Momentum 20D",
+                    "category": "技术因子",
+                    "subcategory": "动量",
+                    "frequency": "日频",
+                    "formula_expr": "ts_mean(returns, 20)",
+                    "trust_tier": "C",
+                    "source_name": "Demo Momentum Paper",
+                },
+                ir={"evidence_snippet": "We define 20-day momentum as ts_mean(returns, 20).", "definition_page": 3},
+                evidence_verified=True,
+            )
+            store.insert_factor(
+                factor_id="demo_vol_20",
+                canonical_hash="hash_demo_2",
+                article_id="art_demo",
+                work_id="arXiv:2612.00001",
+                meta={
+                    "factor_id": "demo_vol_20",
+                    "name_cn": "20日波动率风险",
+                    "name_en": "Volatility 20D",
+                    "category": "风险因子",
+                    "subcategory": "波动率",
+                    "frequency": "日频",
+                    "formula_expr": "ts_std(returns, 20)",
+                    "trust_tier": "C",
+                    "source_name": "Demo Momentum Paper",
+                },
+                ir={"evidence_snippet": "20-day return std.", "definition_page": 5},
+                evidence_verified=False,
+            )
+            store.record_operator_gap(
+                operator_name="cs_neutralize",
+                suggested_signature="cs_neutralize(x, industry)",
+                article_id="art_demo",
+                work_id="arXiv:2612.00001",
+                factor_name="IndNeutMom",
+                formula_expr="cs_neutralize(ts_mean(returns, 20), industry)",
+                page_ref="P4",
+                required_fields=["returns", "industry"],
+                notes="Missing operator",
+            )
+            store.record_telemetry(
+                run_id="run_test_1",
+                worker_id="agent-01",
+                article_id="art_demo",
+                stage="extract",
+                model="deepseek-flash",
+                prompt_tokens=2000,
+                cached_tokens=1500,
+                completion_tokens=400,
+                cost_rmb=0.0025,
+                latency_ms=2000.0,
+                status="ok",
             )
 
         self.server, self.proc_mgr = create_server(
@@ -67,6 +136,11 @@ class TestWebConsole(unittest.TestCase):
         self.assertIn("getFactorFromPaper 控制台", body)
         self.assertIn("daily_rmb", body)
         self.assertIn("duration_minutes", body)
+        self.assertIn("tokRateBadge", body)
+        self.assertIn("articlesPanel", body)
+        self.assertIn("agentsPanel", body)
+        self.assertIn("scoutModal", body)
+        self.assertIn("factorLibModal", body)
 
     def test_config_get_and_post_preserve_secret(self) -> None:
         code, raw = self._req("/api/config")
@@ -151,6 +225,177 @@ class TestWebConsole(unittest.TestCase):
         exp = json.loads(raw_e)["exported"]
         self.assertTrue(Path(exp["factors_meta_csv"]).is_file())
         self.assertTrue(Path(exp["usage_report_md"]).is_file())
+
+    def test_token_rate_active_articles_and_factor_library(self) -> None:
+        # Write a live active_articles.json referencing our current alive PID
+        act_path = self.db_path.parent / "active_articles.json"
+        act_path.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "run_id": "run_live",
+                    "updated_ts": time.time(),
+                    "active": [
+                        {
+                            "article_id": "art_next",
+                            "work_id": "arXiv:2612.00002",
+                            "title": "Queued Volatility Paper",
+                            "source_kind": "arxiv",
+                            "worker_id": "agent-01",
+                            "stage": "大模型提取",
+                            "started_at": time.time() - 5,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        code, raw = self._req("/api/status")
+        self.assertEqual(code, 200)
+        st = json.loads(raw)
+        self.assertGreater(st["token_rate"]["tok_per_sec_10s"], 0.0)
+        self.assertGreater(st["token_rate"]["avg_call_out_tok_per_sec"], 0.0)
+        self.assertEqual(len(st["active_articles"]), 1)
+        self.assertEqual(st["active_articles"][0]["stage"], "大模型提取")
+        self.assertEqual(len(st["recent_articles"]), 1)
+        self.assertEqual(st["recent_articles"][0]["factor_count"], 2)
+        # art_next is active so it should be excluded from up_next_articles
+        self.assertEqual(len(st["up_next_articles"]), 0)
+
+        # Dead PID active_articles.json should be ignored automatically
+        act_path.write_text(
+            json.dumps({"pid": 99999999, "updated_ts": time.time(), "active": [{"article_id": "x"}]}),
+            encoding="utf-8",
+        )
+        _, raw2 = self._req("/api/status")
+        st2 = json.loads(raw2)
+        self.assertEqual(len(st2["active_articles"]), 0)
+        self.assertEqual(len(st2["up_next_articles"]), 1)
+
+        # Factor library search, category filter, verified filter, and CSV download
+        c_all, r_all = self._req("/api/factors")
+        self.assertEqual(c_all, 200)
+        lib = json.loads(r_all)
+        self.assertEqual(lib["all_total"], 2)
+        self.assertEqual(lib["verified_total"], 1)
+        self.assertEqual(lib["category_counts"].get("技术因子"), 1)
+        self.assertEqual(lib["category_counts"].get("风险因子"), 1)
+        self.assertEqual(lib["items"][0]["article_title"], "Demo Momentum Paper")
+
+        q_cat = urllib.parse.urlencode({"category": "技术因子", "verified": "1", "q": "动量"})
+        c_f, r_f = self._req(f"/api/factors?{q_cat}")
+        self.assertEqual(c_f, 200)
+        lib_f = json.loads(r_f)
+        self.assertEqual(lib_f["total"], 1)
+        self.assertEqual(lib_f["items"][0]["factor_id"], "demo_mom_20")
+        self.assertEqual(lib_f["items"][0]["ir"]["definition_page"], 3)
+
+        # Operator gaps API
+        c_g, r_g = self._req("/api/operator-gaps")
+        self.assertEqual(c_g, 200)
+        gaps = json.loads(r_g)
+        self.assertEqual(gaps["total"], 1)
+        self.assertEqual(gaps["summary"][0]["operator_name"], "cs_neutralize")
+
+        # CSV download API
+        c_csv, r_csv = self._req("/api/download/factors.csv")
+        self.assertEqual(c_csv, 200)
+        self.assertIn("factor_id", r_csv)
+        self.assertIn("demo_mom_20", r_csv)
+
+    def test_agents_activity_api(self) -> None:
+        live_path = self.db_path.parent / "agent_live.json"
+        live_path.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "updated_ts": time.time(),
+                    "agents": {
+                        "scout-arxiv": {
+                            "agent_id": "scout-arxiv",
+                            "role": "联网采集",
+                            "action": "在网上找文章",
+                            "stage": "latest",
+                            "target": "arXiv 最新论文",
+                            "detail": "检索量化关键词",
+                            "started_at": time.time() - 8,
+                            "updated_at": time.time(),
+                        },
+                        "scout-crossref-1": {
+                            "agent_id": "scout-crossref-1",
+                            "role": "联网采集",
+                            "action": "在网上找文章",
+                            "stage": "crossref",
+                            "target": "Crossref 通道 1",
+                            "detail": "factor investing",
+                            "started_at": time.time() - 4,
+                            "updated_at": time.time(),
+                        },
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        ev_path = self.db_path.parent / "agent_events.jsonl"
+        ev_path.write_text(
+            json.dumps(
+                {
+                    "ts": "2026-12-17T07:00:00+00:00",
+                    "agent_id": "scout-net",
+                    "role": "联网采集",
+                    "action": "在网上找文章",
+                    "stage": "arXiv最新检索",
+                    "target": "arXiv",
+                    "detail": "新增 5 篇",
+                    "status": "ok",
+                    "tokens": 0,
+                    "duration_s": 3.2,
+                },
+                ensure_ascii=False,
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        # Configure API pool of 50 total workers, default 5 scouts -> 5 scouts + 45 readers = 50 total
+        c_pool, _ = self._req("/api/config", {"console_defaults": {"engine": "API", "workers": 50}})
+        self.assertEqual(c_pool, 200)
+        code, raw = self._req("/api/agents")
+        self.assertEqual(code, 200)
+        act = json.loads(raw)
+        self.assertEqual(act["summary"]["busy_count"], 2)
+        self.assertEqual(act["summary"]["scouting_count"], 2)
+        self.assertTrue(act["summary"]["scouting"])
+        self.assertEqual(act["summary"]["scout_total"], 5)
+        self.assertEqual(act["summary"]["reader_total"], 45)
+        self.assertEqual(act["summary"]["total_agents"], 50)
+        # Timeline should merge legacy scout-net JSONL event (mapped to scout-arxiv) and agent-01 SQLite telemetry
+        ids_in_tl = {e["agent_id"] for e in act["timeline"]}
+        self.assertIn("scout-arxiv", ids_in_tl)
+        self.assertIn("agent-01", ids_in_tl)
+
+        # Also exposed inside /api/status
+        code_s, raw_s = self._req("/api/status")
+        self.assertEqual(code_s, 200)
+        st = json.loads(raw_s)
+        self.assertIn("agent_activity", st)
+        self.assertTrue(st["agent_activity"]["summary"]["scouting"])
+
+        # Update scout_workers to 10 inside 50-agent pool -> 10 scouts + 40 readers = STILL 50 total!
+        code_sw, raw_sw = self._req("/api/config", {"scheduler": {"scout_workers": 10, "continuous_search": True}})
+        self.assertEqual(code_sw, 200)
+        self.assertEqual(json.loads(raw_sw)["scheduler"]["scout_workers"], 10)
+        c_ag10, r_ag10 = self._req("/api/agents")
+        self.assertEqual(c_ag10, 200)
+        ag10 = json.loads(r_ag10)
+        self.assertEqual(ag10["summary"]["scout_total"], 10)
+        self.assertEqual(ag10["summary"]["reader_total"], 40)
+        self.assertEqual(ag10["summary"]["total_agents"], 50)
+        # Out-of-bounds scout_workers rejected
+        c_bad, _ = self._req("/api/config", {"scheduler": {"scout_workers": 25}})
+        self.assertEqual(c_bad, 400)
 
 
 if __name__ == "__main__":

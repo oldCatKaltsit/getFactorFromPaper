@@ -9,11 +9,14 @@ from .db import sha256_bytes, sha256_text
 from .ingest import _http_get
 
 
-def ingest_crossref(store, folder, keyword, count):
+def ingest_crossref(store, folder, keyword, count, offset=0):
     folder.mkdir(parents=True, exist_ok=True)
-    query = urlencode({"query.title": keyword, "rows": count, "sort": "published",
-                       "order": "desc", "filter": "has-abstract:true,type:journal-article",
-                       "select": "DOI,title,abstract,published"})
+    params = {"query.title": keyword, "rows": count, "sort": "published",
+              "order": "desc", "filter": "has-abstract:true,type:journal-article",
+              "select": "DOI,title,abstract,published"}
+    if offset and int(offset) > 0:
+        params["offset"] = int(offset)
+    query = urlencode(params)
     items = json.loads(_http_get("https://api.crossref.org/works?" + query))["message"]["items"]
     return _save_items(store, folder, items)
 
