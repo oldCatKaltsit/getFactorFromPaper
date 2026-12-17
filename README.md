@@ -63,7 +63,8 @@ python -m src.runner run --daemon --dsh --interval 600 --limit 15
 
 ## 监控与产出
 
-- 打开 runs/dashboard.html 查看状态快照、更新时间、文献与证据数量、各来源异常。每分钟刷新，页面可访问不表示进程仍在运行。
+- **本地交互式 Web 控制台（推荐）**：运行 `powershell -ExecutionPolicy Bypass -File .\scripts\console.ps1`（或 `python -B -m src.web_ui --open`），浏览器自动打开 `http://127.0.0.1:8765/`。支持可视化调整每日/累计费用与 Token 上限、连续运行时长（如 2 小时自动收尾）、并发数、搜索翻页周期，一键启动/优雅暂停、清除搜索冷却、导出 CSV/周报并实时查看进度条与日志（仅绑定本机，不暴露任何 API Key）。
+- 打开 runs/dashboard.html 查看静态状态快照、更新时间、文献与证据数量、各来源异常。每分钟刷新，页面可访问不表示进程仍在运行。
 - runs/status.json、schedule.json、cycles-YYYY-MM.jsonl 分别是最近状态、增量游标和每轮记录。degraded 时检查 errors 中失败的来源或积压记录，其他来源仍可工作。
 - runs/state.sqlite 保存队列、因子和调用日志。runs/outputs/ 下有 factors_meta.csv、factors_ir.jsonl、blocked_records.jsonl、operator_gaps.jsonl。
 - 每天本地 18 时以后首次完成调度时写入 runs/daily-YYYY-MM-DD.md，当天后续更新。执行 `python -m src.runner export --with-report` 输出额外用量与周报草稿。
