@@ -36,7 +36,10 @@ def load_config(config_path: Path | None) -> dict[str, Any]:
 
 
 def load_system_prompt(prompt_path: Path | None = None) -> str:
-    p = prompt_path or (PROMPTS_DIR / "extract_factor_v1.md")
+    if prompt_path is not None:
+        return prompt_path.read_text(encoding="utf-8")
+    v2 = PROMPTS_DIR / "extract_factor_v2.md"
+    p = v2 if v2.is_file() else (PROMPTS_DIR / "extract_factor_v1.md")
     return p.read_text(encoding="utf-8")
 
 

@@ -17,8 +17,11 @@ Run all commands from the repository root, where `src/` and `config.example.json
 Read README.md in the current project. Use the user's existing project directory, never a temporary copy for production. Run commands in PowerShell.
 
 - Offline check: `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 check`.
+- Interactive Web Console (human sets budget/duration targets, observes live progress & logs, reviews results): `powershell -ExecutionPolicy Bypass -File .\scripts\console.ps1` (or `python -B -m src.web_ui --open` on `http://127.0.0.1:8765/`).
 - Collect one live batch without model calls: `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 collect`.
+- Timed continuous unattended DSH run (e.g. 2 hours auto-stop + auto-export): `python -B -m src.runner run --daemon --dsh --workers 2 --limit 15 --interval 60 --duration-minutes 120`.
 - For one authorized DSH trial on the existing queue: `python -m src.runner run --daemon --dsh --offline --max-cycles 1 --limit 1`.
+- Extraction uses versioned system prompt `prompts/extract_factor_v2.md` (tuned from v1 audit: concrete empirical windows, equivalent registered ops like `ts_std*ts_std`, strict non-finance filtering). Default budget cap is ¥100 daily / ¥100 total (60M tokens).
 - When asked to start unattended DSH extraction, register once: `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 install -Engine DSH -EnablePaid`. Check the task state. Do not also start a foreground loop. Do not run a paid trial or install during a status check.
 - For monitoring, read runs/status.json, runs/dashboard.html and the current daily report. Use the script's status, stop, resume -EnablePaid and uninstall actions. Never remove the database to reset budgets.
 - No separate API key for the DSH headless path. Use the signed-in Windows user's local DSH credentials via scripts/extract-only.yml. Read measured DSH tokens from session usage. Keep legacy estimates and missing usage separate. On dsh_pause inspect pause_reason and wait for explicit resume. Never auto-approve OCR evidence. See README for the optional English OCR installer. Only use API mode when requested.

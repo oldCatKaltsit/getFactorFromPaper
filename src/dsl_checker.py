@@ -311,8 +311,8 @@ class DSLChecker:
                             set_err("E_LOOKAHEAD", f"delay 步长 {ival} < 0，疑似引入未来数据")
                         elif not spec.get("allow_zero_window") and ival <= 0:
                             set_err("E_BAD_PARAM", f"算子 '{op_name}' 窗口参数 {ival} 必须 > 0")
-                        elif ival > 1250:
-                            set_err("E_BAD_PARAM", f"算子 '{op_name}' 窗口参数 {ival} 超出合理上限 (1250)")
+                        elif ival > 2520:
+                            set_err("E_BAD_PARAM", f"算子 '{op_name}' 窗口参数 {ival} 超出合理上限 (2520)")
                         else:
                             window_params.setdefault(op_name, []).append(ival)
 

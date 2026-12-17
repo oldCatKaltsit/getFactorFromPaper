@@ -18,6 +18,21 @@ def ingest_crossref(store, folder, keyword, count):
     return _save_items(store, folder, items)
 
 
+_NON_FINANCE_RE = re.compile(
+    r"\b(spatial equity|social equity|health equity|gender equity|climate|urban|disaster|"
+    r"contractual equity|remedial|dispute resolution|hospital|patient|housing|municipality|"
+    r"stock-renewal|livestock|fishery|carbon stock|forest stock|seed stock)\b",
+    re.I,
+)
+_FINANCE_CORE_RE = re.compile(
+    r"\b(asset pricing|stock return|stock returns|equity return|equity returns|alpha factor|"
+    r"cross-sectional return|fama[- ]french|fama[- ]macbeth|sharpe ratio|information coefficient|"
+    r"rank ic|idiosyncratic volatility|momentum factor|reversal factor|factor investing|"
+    r"quantitative trading|stock market|a-share|crsp|csi\s*300|s&p\s*500)\b",
+    re.I,
+)
+
+
 def _save_items(store, folder, items, filter_topic=True):
     folder.mkdir(parents=True, exist_ok=True)
     added = usable = 0
@@ -25,10 +40,10 @@ def _save_items(store, folder, items, filter_topic=True):
         doi = item.get("DOI", "").strip().lower()
         title = (item.get("title") or [""])[0]
         abstract = BeautifulSoup(item.get("abstract") or "", "html.parser").get_text(" ", strip=True)
-        if not doi or len(abstract) < 150 or filter_topic and not re.search(
-            r"\b(stock|equity|portfolio|asset pricing|financial market|share price|equities|stocks)\b",
-            title + " " + abstract, re.I
-        ):
+        combined = title + " " + abstract
+        if not doi or len(abstract) < 150:
+            continue
+        if filter_topic and (_NON_FINANCE_RE.search(combined) or not _FINANCE_CORE_RE.search(combined)):
             continue
         usable += 1
         article_id = "crossref_" + sha256_text(doi)[:24]

@@ -41,14 +41,25 @@
       "q-fin.PM",
       "q-fin.ST",
       "q-fin.TR",
-      "q-fin.CP"
+      "q-fin.CP",
+      "q-fin.RM",
+      "q-fin.GN"
     ],
     "arxiv_keywords": [
-      "cross-sectional stock return",
-      "alpha factor",
-      "equity factor",
-      "stock momentum reversal",
-      "asset pricing factor"
+      "momentum",
+      "reversal",
+      "volatility",
+      "liquidity",
+      "turnover",
+      "factor model",
+      "alpha",
+      "stock returns",
+      "idiosyncratic",
+      "portfolio",
+      "anomaly",
+      "earnings",
+      "cross-sectional",
+      "trading volume"
     ],
     "max_pages_per_doc": 6,
     "max_chars_per_doc": 14000
