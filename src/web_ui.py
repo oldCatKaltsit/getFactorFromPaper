@@ -13,6 +13,7 @@ Security:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import subprocess
@@ -36,6 +37,29 @@ from .runner import load_config
 _PROC_LOCK = threading.Lock()
 
 
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 class ProcessManager:
     """Manages a single background runner subprocess started from the Web Console."""
 
@@ -44,14 +68,30 @@ class ProcessManager:
         self.runs_dir = runs_dir
         self.python_exe = python_exe or sys.executable
         self.log_path = runs_dir / "console_runner.log"
+        self.meta_path = runs_dir / "console_proc.json"
         self._proc: subprocess.Popen[Any] | None = None
         self._meta: dict[str, Any] = {}
         self._log_file: Any = None
+        if self.meta_path.is_file():
+            try:
+                saved = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                if _is_pid_alive(saved.get("pid")):
+                    self._meta = saved
+            except Exception:
+                pass
+
+    def _save_meta(self, payload: dict[str, Any]) -> None:
+        try:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            self.meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def _refresh(self) -> None:
         if self._proc is not None and self._proc.poll() is not None:
             self._meta["exit_code"] = self._proc.returncode
             self._meta["finished_at"] = time.time()
+            self._meta["pid"] = None
             self._proc = None
             if self._log_file is not None:
                 try:
@@ -59,23 +99,33 @@ class ProcessManager:
                 except Exception:
                     pass
                 self._log_file = None
+            self._save_meta(self._meta)
 
     def is_running(self) -> bool:
         with _PROC_LOCK:
             self._refresh()
-            return self._proc is not None
+            if self._proc is not None:
+                return True
+            return _is_pid_alive(self._meta.get("pid"))
 
     def info(self) -> dict[str, Any]:
         with _PROC_LOCK:
             self._refresh()
-            running = self._proc is not None
+            now = time.time()
+            ext_alive = (self._proc is None) and _is_pid_alive(self._meta.get("pid"))
+            running = (self._proc is not None) or ext_alive
             out = dict(self._meta)
             out["running"] = running
-            out["pid"] = self._proc.pid if self._proc is not None else None
+            out["pid"] = self._proc.pid if self._proc is not None else (self._meta.get("pid") if ext_alive else None)
+            out["server_now"] = now
             if running and out.get("deadline_ts"):
-                out["remaining_seconds"] = max(0, int(out["deadline_ts"] - time.time()))
+                out["remaining_seconds"] = max(0, int(out["deadline_ts"] - now))
             else:
                 out["remaining_seconds"] = 0
+            if running and out.get("started_at"):
+                out["elapsed_seconds"] = max(0, int(now - float(out["started_at"])))
+            else:
+                out["elapsed_seconds"] = 0
             return out
 
     def start(
@@ -147,8 +197,10 @@ class ProcessManager:
             )
             now = time.time()
             self._meta = {
+                "pid": self._proc.pid,
                 "engine": "COLLECT" if collect_only else engine.upper(),
                 "workers": workers,
+                "max_engine_workers": 2 if engine.upper() == "DSH" else 50,
                 "limit": int(limit),
                 "interval": int(interval),
                 "duration_minutes": float(duration_minutes),
@@ -156,9 +208,9 @@ class ProcessManager:
                 "deadline_ts": (now + float(duration_minutes) * 60.0) if (not collect_only and duration_minutes > 0) else None,
                 "cmd": " ".join(cmd),
             }
+            self._save_meta(self._meta)
             return {
                 "running": True,
-                "pid": self._proc.pid,
                 **self._meta,
             }
 
@@ -322,6 +374,10 @@ def collect_status_snapshot(
     counts = {"factors": 0, "verified": 0, "blocked": 0, "operator_gaps": 0}
     recent_runs: list[dict[str, Any]] = []
     recent_factors: list[dict[str, Any]] = []
+    tok_breakdown: dict[str, dict[str, int]] = {
+        "today": {"prompt_miss": 0, "cached": 0, "completion": 0, "total": 0},
+        "total": {"prompt_miss": 0, "cached": 0, "completion": 0, "total": 0},
+    }
 
     if db_path.is_file():
         with StateStore(db_path) as store:
@@ -333,6 +389,28 @@ def collect_status_snapshot(
                 counts["verified"] = int(f_row[1])
                 counts["blocked"] = int(conn.execute("SELECT COUNT(*) FROM blocked_records").fetchone()[0])
                 counts["operator_gaps"] = int(conn.execute("SELECT COUNT(*) FROM operator_gaps").fetchone()[0])
+
+                t_all = conn.execute(
+                    "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(cached_tokens),0), COALESCE(SUM(completion_tokens),0) FROM telemetry"
+                ).fetchone()
+                p_all, c_all, o_all = int(t_all[0]), int(t_all[1]), int(t_all[2])
+                tok_breakdown["total"] = {
+                    "prompt_miss": max(0, p_all - c_all),
+                    "cached": c_all,
+                    "completion": o_all,
+                    "total": p_all + o_all,
+                }
+                t_day = conn.execute(
+                    "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(cached_tokens),0), COALESCE(SUM(completion_tokens),0) FROM telemetry WHERE date(created_at,'localtime')=date('now','localtime')"
+                ).fetchone()
+                p_d, c_d, o_d = int(t_day[0]), int(t_day[1]), int(t_day[2])
+                tok_breakdown["today"] = {
+                    "prompt_miss": max(0, p_d - c_d),
+                    "cached": c_d,
+                    "completion": o_d,
+                    "total": p_d + o_d,
+                }
+
                 recent_runs = [
                     dict(r)
                     for r in conn.execute(
@@ -353,6 +431,15 @@ def collect_status_snapshot(
     next_search = sched_cursor.get("next_search") or 0
     cooldown_left = max(0, int(float(next_search) - time.time())) if next_search else 0
 
+    proc_info = proc_mgr.info()
+    # Fallback: if an external runner is alive according to status.json pid, reflect it cleanly
+    if not proc_info["running"] and _is_pid_alive(file_status.get("pid")):
+        proc_info["running"] = True
+        proc_info["pid"] = file_status.get("pid")
+        proc_info["engine"] = "DSH" if file_status.get("model") == "dsh-headless" else "API"
+        proc_info["workers"] = int(((file_status.get("sources") or {}).get("batch") or {}).get("max_workers") or (2 if proc_info["engine"] == "DSH" else 5))
+        proc_info["max_engine_workers"] = 2 if proc_info["engine"] == "DSH" else 50
+
     return {
         "phase": file_status.get("phase", "idle"),
         "updated": file_status.get("updated", ""),
@@ -364,13 +451,14 @@ def collect_status_snapshot(
         "queue": queue,
         "counts": counts,
         "spend": spend,
+        "token_breakdown": tok_breakdown,
         "limits": {
             "daily_rmb": settings["scheduler"]["daily_rmb"],
             "daily_tokens": settings["scheduler"]["daily_tokens"],
             "max_cost_rmb": settings["budget"]["max_cost_rmb"],
             "max_total_tokens": settings["budget"]["max_total_tokens"],
         },
-        "process": proc_mgr.info(),
+        "process": proc_info,
         "recent_runs": recent_runs,
         "recent_factors": recent_factors,
     }
@@ -500,6 +588,66 @@ INDEX_HTML = r"""<!doctype html>
   }
   .pill-row { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); }
   .pill { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-family: var(--mono); }
+
+  /* Antigravity Context-Window Style Dynamic Gauges */
+  .gauges { display: grid; grid-template-columns: 1fr 1.25fr; gap: 12px; margin-bottom: 14px; }
+  @media (max-width: 960px) { .gauges { grid-template-columns: 1fr; } }
+  .gauge-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .gauge-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .gauge-num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 600; }
+  .seg-tabs { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+  .seg-tab {
+    font-size: 11px; padding: 2px 8px; border-radius: 4px; border: none; background: transparent;
+    color: var(--muted); cursor: pointer;
+  }
+  .seg-tab.active { background: var(--panel-2); color: var(--text); font-weight: 600; }
+
+  .ctx-track {
+    position: relative; height: 14px; background: #1d2430; border: 1px solid #2b3545;
+    border-radius: 999px; overflow: hidden; display: flex;
+  }
+  .ctx-track.sm { height: 11px; margin-top: 8px; }
+  .ctx-seg {
+    height: 100%; transition: width .45s cubic-bezier(.22,1,.36,1); position: relative;
+  }
+  .ctx-seg.time { background: linear-gradient(90deg, #2563eb, #38bdf8); }
+  .ctx-seg.time.done { background: linear-gradient(90deg, #16a34a, #22c55e); }
+  .ctx-seg.miss { background: #3b82f6; }
+  .ctx-seg.hit { background: #10b981; }
+  .ctx-seg.out { background: #a855f7; }
+  .ctx-track.active::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(110deg, transparent 25%, rgba(255,255,255,.14) 50%, transparent 75%);
+    background-size: 220% 100%; animation: sheen 2.2s linear infinite;
+  }
+  @keyframes sheen { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+  .tick {
+    position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,.18); pointer-events: none;
+  }
+  .tick.warn { background: rgba(245,158,11,.55); }
+  .tick.crit { background: rgba(239,68,68,.65); }
+
+  .legend {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-top: 8px; font-size: 11.5px; color: var(--muted);
+  }
+  .legend-items { display: flex; flex-wrap: wrap; gap: 12px; }
+  .lg-item { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); }
+  .lg-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .delta-pill {
+    font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+    background: rgba(16,185,129,.16); color: #6ee7b7; border: 1px solid rgba(16,185,129,.35);
+    opacity: 0; transition: opacity .35s;
+  }
+  .delta-pill.show { opacity: 1; }
+  .worker-strip {
+    margin-top: 10px; padding-top: 8px; border-top: 1px dashed #26303d;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
+  }
+  .worker-dots { display: inline-flex; flex-wrap: wrap; gap: 3px; max-width: 240px; }
+  .w-dot { width: 7px; height: 7px; border-radius: 2px; background: #26303d; }
+  .w-dot.on { background: var(--green); box-shadow: 0 0 5px rgba(34,197,94,.5); }
+  .w-dot.cap { background: #334155; }
 </style>
 </head>
 <body>
@@ -516,6 +664,66 @@ INDEX_HTML = r"""<!doctype html>
       <button onclick="collectOnce()">↓ 仅联网采集一轮</button>
       <button onclick="resetCooldown()">↻ 清除搜索冷却</button>
       <button onclick="exportReports()">📄 导出 CSV 与周报</button>
+    </div>
+  </div>
+
+  <!-- Antigravity-Style Live Time & Token Window Gauges -->
+  <div class="gauges">
+    <div class="card">
+      <div class="gauge-head">
+        <div class="gauge-title"><span>⏱ 运行时间窗口</span></div>
+        <div class="gauge-num" id="timePctLabel">未定时 / 空闲</div>
+      </div>
+      <div class="ctx-track" id="timeTrack">
+        <div class="ctx-seg time" id="timeSeg" style="width:0%"></div>
+        <div class="tick" style="left:25%"></div>
+        <div class="tick" style="left:50%"></div>
+        <div class="tick" style="left:75%"></div>
+      </div>
+      <div class="legend">
+        <span id="timeElapsed" style="font-family:var(--mono);">已运行 00:00:00</span>
+        <span id="timeRemain" style="font-family:var(--mono);">剩余 --:--:--</span>
+      </div>
+      <div class="worker-strip">
+        <span id="workerSummary" style="color:var(--muted);">活跃并发 Agent: 0</span>
+        <span class="worker-dots" id="workerDots"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="gauge-head">
+        <div class="gauge-title">
+          <span>📊 Token 消耗窗口</span>
+          <span class="seg-tabs">
+            <button id="tabToday" class="seg-tab active" onclick="setTokScope('today')">今日</button>
+            <button id="tabTotal" class="seg-tab" onclick="setTokScope('total')">累计</button>
+          </span>
+          <span id="tokDeltaPill" class="delta-pill">+0 tok</span>
+        </div>
+        <div class="gauge-num" id="tokWindowHeadline">0 / 60.00M (0.00%)</div>
+      </div>
+      <!-- Track 1: Quota occupancy (true-to-scale against cap) -->
+      <div class="ctx-track" id="tokQuotaTrack" title="相对总上限的真实配额占用">
+        <div class="ctx-seg miss" id="tqMiss" style="width:0%"></div>
+        <div class="ctx-seg hit" id="tqHit" style="width:0%"></div>
+        <div class="ctx-seg out" id="tqOut" style="width:0%"></div>
+        <div class="tick warn" style="left:75%" title="75% 预警线"></div>
+        <div class="tick crit" style="left:90%" title="90% 熔断警戒线"></div>
+      </div>
+      <!-- Track 2: Consumed token composition breakdown (100% normalized like Context Window) -->
+      <div class="ctx-track sm" id="tokCompTrack" title="已消耗 Token 构成比例（Input未缓存 / 缓存命中 / Output）">
+        <div class="ctx-seg miss" id="tcMiss" style="width:0%"></div>
+        <div class="ctx-seg hit" id="tcHit" style="width:0%"></div>
+        <div class="ctx-seg out" id="tcOut" style="width:0%"></div>
+      </div>
+      <div class="legend">
+        <div class="legend-items">
+          <span class="lg-item"><i class="lg-dot" style="background:#3b82f6"></i><span id="lgMiss">Input未缓存 0</span></span>
+          <span class="lg-item"><i class="lg-dot" style="background:#10b981"></i><span id="lgHit">缓存命中 0</span></span>
+          <span class="lg-item"><i class="lg-dot" style="background:#a855f7"></i><span id="lgOut">Output 0</span></span>
+        </div>
+        <span id="lgCost" style="font-family:var(--mono);color:var(--text);">¥0.0000 / ¥100</span>
+      </div>
     </div>
   </div>
 
@@ -703,7 +911,126 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const fmtNum = (n) => Number(n || 0).toLocaleString('en-US');
-const fmtTokM = (n) => (Number(n || 0) >= 1e6 ? (Number(n) / 1e6).toFixed(2) + 'M' : fmtNum(n));
+const fmtTokM = (n) => {
+  const v = Number(n || 0);
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+  return String(v);
+};
+const fmtHMS = (sec) => {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = String(Math.floor(s / 3600)).padStart(2, '0');
+  const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+  const r = String(s % 60).padStart(2, '0');
+  return `${h}:${m}:${r}`;
+};
+
+let tokScope = 'today';
+let lastStatus = null;
+let lastTotalTokensSeen = null;
+let clockOffsetMs = 0;
+
+function setTokScope(scope) {
+  tokScope = scope;
+  $('tabToday').classList.toggle('active', scope === 'today');
+  $('tabTotal').classList.toggle('active', scope === 'total');
+  if (lastStatus) renderTokenGauge(lastStatus);
+}
+
+function renderTimeGauge(st) {
+  const proc = (st && st.process) || {};
+  const track = $('timeTrack');
+  const seg = $('timeSeg');
+  const nowSec = (Date.now() + clockOffsetMs) / 1000;
+
+  if (proc.running && proc.started_at) {
+    const elapsed = Math.max(0, nowSec - Number(proc.started_at));
+    track.classList.add('active');
+    if (proc.deadline_ts) {
+      const total = Math.max(1, Number(proc.deadline_ts) - Number(proc.started_at));
+      const rem = Math.max(0, Number(proc.deadline_ts) - nowSec);
+      const pct = Math.min(100, (elapsed / total) * 100);
+      seg.style.width = pct.toFixed(2) + '%';
+      seg.className = 'ctx-seg time' + (pct >= 100 ? ' done' : '');
+      const eta = new Date(Number(proc.deadline_ts) * 1000);
+      const etaStr = `${String(eta.getHours()).padStart(2,'0')}:${String(eta.getMinutes()).padStart(2,'0')}`;
+      $('timePctLabel').textContent = `${pct.toFixed(1)}% · 预计 ${etaStr} 结束`;
+      $('timeElapsed').textContent = `已运行 ${fmtHMS(elapsed)} / ${fmtHMS(total)}`;
+      $('timeRemain').textContent = `剩余 ${fmtHMS(rem)}`;
+    } else {
+      seg.style.width = '100%';
+      seg.className = 'ctx-seg time';
+      $('timePctLabel').textContent = '连续运行中（不限时）';
+      $('timeElapsed').textContent = `已运行 ${fmtHMS(elapsed)}`;
+      $('timeRemain').textContent = '手动暂停或预算触顶停止';
+    }
+  } else {
+    track.classList.remove('active');
+    seg.style.width = '0%';
+    seg.className = 'ctx-seg time';
+    $('timePctLabel').textContent = st && st.phase === 'completed' ? '100% · 已按时完成' : '空闲 / 未启动';
+    $('timeElapsed').textContent = '已运行 00:00:00';
+    $('timeRemain').textContent = '剩余 --:--:--';
+  }
+
+  // Concurrency visual strip (explicitly shows 2 DSH vs 50 API!)
+  const wActive = proc.running ? Number(proc.workers || 0) : 0;
+  const eng = proc.engine || $('engine').value || 'DSH';
+  const wMax = proc.max_engine_workers || (eng === 'DSH' ? 2 : 50);
+  const modeHint = eng === 'DSH' ? 'DSH无头上限2，切API可开50' : 'API高并发模式';
+  $('workerSummary').innerHTML = proc.running
+    ? `当前活跃并发: <strong style="color:var(--text)">${wActive} 个 ${eng} Agent</strong>（${modeHint}）`
+    : `当前未运行（已选 ${eng} 引擎，上限 ${wMax} 并发）`;
+  const dotsTotal = Math.min(50, wMax);
+  let html = '';
+  for (let i = 0; i < dotsTotal; i++) {
+    html += `<i class="w-dot ${i < wActive ? 'on' : 'cap'}"></i>`;
+  }
+  $('workerDots').innerHTML = html;
+}
+
+function renderTokenGauge(st) {
+  const bd = (st.token_breakdown && st.token_breakdown[tokScope]) || { prompt_miss: 0, cached: 0, completion: 0, total: 0 };
+  const lim = st.limits || {};
+  const sp = st.spend || {};
+  const tokLimit = tokScope === 'today' ? Number(lim.daily_tokens || 1) : Number(lim.max_total_tokens || 1);
+  const rmbUsed = tokScope === 'today' ? Number(sp.daily_rmb || 0) : Number(sp.rmb || 0);
+  const rmbLimit = tokScope === 'today' ? Number(lim.daily_rmb || 1) : Number(lim.max_cost_rmb || 1);
+
+  const used = Math.max(0, Number(bd.total || 0));
+  const quotaPct = tokLimit > 0 ? Math.min(100, (used / tokLimit) * 100) : 0;
+  $('tokWindowHeadline').textContent = `${fmtTokM(used)} / ${fmtTokM(tokLimit)} (${quotaPct.toFixed(2)}%)`;
+
+  const isRunning = !!(st.process && st.process.running);
+  $('tokQuotaTrack').classList.toggle('active', isRunning);
+  $('tokCompTrack').classList.toggle('active', isRunning);
+
+  // Track 1: true-to-scale occupancy against budget cap
+  const qMiss = tokLimit > 0 ? (bd.prompt_miss / tokLimit * 100) : 0;
+  const qHit = tokLimit > 0 ? (bd.cached / tokLimit * 100) : 0;
+  const qOut = tokLimit > 0 ? (bd.completion / tokLimit * 100) : 0;
+  $('tqMiss').style.width = (qMiss > 0 ? Math.max(0.4, qMiss) : 0).toFixed(2) + '%';
+  $('tqHit').style.width = (qHit > 0 ? Math.max(0.4, qHit) : 0).toFixed(2) + '%';
+  $('tqOut').style.width = (qOut > 0 ? Math.max(0.4, qOut) : 0).toFixed(2) + '%';
+
+  // Track 2: 100% normalized composition (Antigravity context-window style)
+  const cMiss = used > 0 ? (bd.prompt_miss / used * 100) : 0;
+  const cHit = used > 0 ? (bd.cached / used * 100) : 0;
+  const cOut = used > 0 ? (bd.completion / used * 100) : 0;
+  $('tcMiss').style.width = cMiss.toFixed(2) + '%';
+  $('tcHit').style.width = cHit.toFixed(2) + '%';
+  $('tcOut').style.width = cOut.toFixed(2) + '%';
+  $('tcMiss').title = `Input 未缓存: ${fmtNum(bd.prompt_miss)} (${cMiss.toFixed(1)}%)`;
+  $('tcHit').title = `Input 缓存命中: ${fmtNum(bd.cached)} (${cHit.toFixed(1)}%)`;
+  $('tcOut').title = `Output 生成: ${fmtNum(bd.completion)} (${cOut.toFixed(1)}%)`;
+
+  const promptSum = bd.prompt_miss + bd.cached;
+  const cacheRate = promptSum > 0 ? (bd.cached / promptSum * 100).toFixed(1) : '0.0';
+  $('lgMiss').textContent = `Input未缓存 ${fmtTokM(bd.prompt_miss)} (${cMiss.toFixed(0)}%)`;
+  $('lgHit').textContent = `缓存命中 ${fmtTokM(bd.cached)} (命中率${cacheRate}%)`;
+  $('lgOut').textContent = `Output ${fmtTokM(bd.completion)} (${cOut.toFixed(0)}%)`;
+  $('lgCost').textContent = `¥${rmbUsed.toFixed(4)} / ¥${rmbLimit.toFixed(0)}`;
+}
 
 function showToast(msg, ok = true) {
   const el = $('toast');
@@ -865,6 +1192,23 @@ function setBar(barId, pct) {
 async function refreshStatus() {
   try {
     const [st, lg] = await Promise.all([api('/api/status'), api('/api/logs')]);
+    lastStatus = st;
+    if (st.process && st.process.server_now) {
+      clockOffsetMs = Number(st.process.server_now) * 1000 - Date.now();
+    }
+    const curTotalTok = Number((st.spend && st.spend.tokens) || 0);
+    if (lastTotalTokensSeen !== null && curTotalTok > lastTotalTokensSeen) {
+      const diff = curTotalTok - lastTotalTokensSeen;
+      const pill = $('tokDeltaPill');
+      pill.textContent = `+${fmtNum(diff)} tok`;
+      pill.classList.add('show');
+      setTimeout(() => pill.classList.remove('show'), 4000);
+    }
+    lastTotalTokensSeen = curTotalTok;
+
+    renderTimeGauge(st);
+    renderTokenGauge(st);
+
     const proc = st.process || {};
     const badge = $('statusBadge');
     let cls = 'ok', label = st.phase || 'idle';
@@ -946,6 +1290,7 @@ async function refreshStatus() {
 
 loadConfig().then(refreshStatus);
 setInterval(refreshStatus, 3000);
+setInterval(() => { if (lastStatus) renderTimeGauge(lastStatus); }, 1000);
 </script>
 </body>
 </html>
