@@ -951,7 +951,7 @@ INDEX_HTML = r"""<!doctype html>
         <div style="overflow-x:auto;">
           <table>
             <thead>
-              <tr><th>Run ID</th><th>模型</th><th>并发</th><th>完成</th><th>入库/拦截/缺口</th><th>Tokens</th><th>估算费用</th><th>耗时</th></tr>
+              <tr><th>开始时间</th><th>Run ID</th><th>模型</th><th>并发</th><th>完成</th><th>入库/拦截/缺口</th><th>Tokens</th><th>估算费用</th><th>耗时</th></tr>
             </thead>
             <tbody id="runsBody"></tbody>
           </table>
@@ -963,7 +963,7 @@ INDEX_HTML = r"""<!doctype html>
         <div style="overflow-x:auto;">
           <table>
             <thead>
-              <tr><th>因子名</th><th>大类/频率</th><th>标准 DSL 表达式</th><th>证据</th></tr>
+              <tr><th>入库时间</th><th>因子名</th><th>大类/频率</th><th>标准 DSL 表达式</th><th>证据</th></tr>
             </thead>
             <tbody id="factorsBody"></tbody>
           </table>
@@ -988,6 +988,17 @@ const fmtHMS = (sec) => {
   const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
   const r = String(s % 60).padStart(2, '0');
   return `${h}:${m}:${r}`;
+};
+const fmtLocalTime = (iso) => {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
 };
 
 let tokScope = 'today';
@@ -1379,6 +1390,7 @@ async function refreshStatus() {
 
     $('runsBody').innerHTML = (st.recent_runs || []).map(r => `
       <tr>
+        <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${r.started_at || ''}">${fmtLocalTime(r.started_at)}</td>
         <td class="mono">${r.run_id}</td>
         <td class="mono">${r.model}</td>
         <td class="mono">${r.max_workers}</td>
@@ -1387,15 +1399,16 @@ async function refreshStatus() {
         <td class="mono">${fmtNum(r.total_tokens)}</td>
         <td class="mono">¥${Number(r.total_cost_rmb || 0).toFixed(4)}</td>
         <td class="mono">${Number(r.wall_seconds || 0).toFixed(1)}s</td>
-      </tr>`).join('') || '<tr><td colspan="8" style="color:var(--muted)">暂无记录</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="9" style="color:var(--muted)">暂无记录</td></tr>';
 
     $('factorsBody').innerHTML = (st.recent_factors || []).map(f => `
       <tr>
+        <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${f.created_at || ''}">${fmtLocalTime(f.created_at)}</td>
         <td>${f.name_cn}</td>
         <td class="mono">${f.category} · ${f.frequency}</td>
         <td class="expr">${f.formula_expr}</td>
         <td class="mono">${f.evidence_verified ? '✓' : '-'}</td>
-      </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">暂无入库因子</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">暂无入库因子</td></tr>';
   } catch (e) {
     $('statusText').textContent = '连接断开';
   }
