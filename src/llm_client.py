@@ -24,6 +24,8 @@ class LLMResponse:
     model: str
     status: str = "ok"
     error_msg: str = ""
+    usage_source: str = "api"
+    session_id: str = ""
 
 
 class RateLimiter:
@@ -269,6 +271,7 @@ class MockLLMClient:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMResponse(
             content=content,
+            usage_source="mock",
             prompt_tokens=prompt_toks,
             cached_tokens=cached_toks,
             completion_tokens=comp_toks,

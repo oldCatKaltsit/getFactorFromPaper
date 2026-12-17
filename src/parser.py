@@ -11,13 +11,14 @@ import shutil
 import subprocess
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
 
 from .db import sha256_bytes
+from .formula_ocr import PDF_LOCK, read_images
 
 # Try importing upgraded factor-flow-benchmark/flow.py directly so our evidence
 # verification stays 100% in sync with the team's 20/20 benchmarked gate.
@@ -78,6 +79,7 @@ class ParsedDocument:
     pages: list[str]
     format: str
     ocr_needed: bool
+    ocr_pages: dict[int, str] = field(default_factory=dict)
 
     @property
     def page_count(self) -> int:
@@ -145,15 +147,20 @@ def parse_document(path: Path | str, cache_dir: Path | None = None) -> ParsedDoc
     sha = sha256_bytes(raw)
     suffix = p.suffix.lower()
 
+    def assemble(pages):
+        images = read_images(raw, pages, sha, cache_dir) if suffix == ".pdf" else {}
+        needed = not images and not any(len(pg.strip()) >= 40 for pg in pages)
+        return ParsedDocument(p, sha, pages, suffix.lstrip("."), needed, images)
+
     cache_file = (cache_dir / f"{sha}.txt") if cache_dir else None
     if cache_file and cache_file.is_file():
         cached_text = cache_file.read_text(encoding="utf-8")
         pages = cached_text.split("\f")
-        ocr_needed = not any(len(pg.strip()) >= 40 for pg in pages)
-        return ParsedDocument(p, sha, pages, suffix.lstrip("."), ocr_needed)
+        return assemble(pages)
 
     if suffix == ".pdf":
-        pages = _extract_pdf_pages(raw)
+        with PDF_LOCK:
+            pages = _extract_pdf_pages(raw)
     elif suffix in (".html", ".htm"):
         pages = _extract_html_pages(raw)
     elif suffix in (".txt", ".md"):
@@ -170,8 +177,7 @@ def parse_document(path: Path | str, cache_dir: Path | None = None) -> ParsedDoc
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text("\f".join(pages), encoding="utf-8")
 
-    ocr_needed = not any(len(pg.strip()) >= 40 for pg in pages)
-    return ParsedDocument(p, sha, pages, suffix.lstrip("."), ocr_needed)
+    return assemble(pages)
 
 
 def score_page_signal(page_text: str, page_num: int, total_pages: int) -> float:
@@ -223,7 +229,8 @@ def select_high_signal_pages(
 
     scored = [
         (
-            score_page_signal(pg, idx, doc.page_count) + (2.5 if idx in anchor_pages else 0.0),
+            score_page_signal(pg + doc.ocr_pages.get(idx, ""), idx, doc.page_count)
+            + (5 if idx in doc.ocr_pages else 0) + (2.5 if idx in anchor_pages else 0.0),
             idx,
         )
         for idx, pg in enumerate(doc.pages, 1)
@@ -235,6 +242,18 @@ def select_high_signal_pages(
     used_chars = 0
     final_pages: list[int] = []
 
+    # Reserve space for images even when long native pages fill the input window.
+    images = [n for n in chosen_nums if n in doc.ocr_pages]
+    if images:
+        allowance = max_chars if not any(p.strip() for p in doc.pages) else max_chars // 3
+        for n in images:
+            label = f"\n===== [Page {n} / {doc.page_count}] [OCR unverified] =====\n"
+            size = allowance // len(images) - len(label)
+            if size > 0:
+                block = label + doc.ocr_pages[n][:size]
+                parts.append(block)
+                used_chars += len(block)
+                final_pages.append(n)
     for pg_no in chosen_nums:
         body = doc.pages[pg_no - 1].strip()
         if not body:
@@ -244,9 +263,9 @@ def select_high_signal_pages(
         if remaining < 300:
             break
         if len(body) > remaining:
-            body = body[:remaining] + "\n...[truncated]..."
+            body = body[:remaining-18] + "\n...[truncated]..."
         parts.append(header + body)
         used_chars += len(header) + len(body)
         final_pages.append(pg_no)
 
-    return final_pages, "".join(parts).strip()
+    return sorted(set(final_pages)), "".join(parts).strip()

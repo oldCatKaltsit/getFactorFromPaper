@@ -32,3 +32,6 @@
   disabled: true
 - id: dsh-computer
   disabled: true
+
+- id: credentials
+  disabled: false

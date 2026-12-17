@@ -45,7 +45,7 @@ python -m src.runner run --daemon --dsh --interval 600 --limit 15
 
 - DSH 入口要求 dsh --profile headless --help 可用，账号有额度。每次从 stdin 提交一个任务，默认单并发，最多 2。通过独立的只读配置禁用命令、文件、网页及子代理等工具。不会把论文当成脚本执行。DSH 可能在本机留存会话。
 - API 模式省略 --dsh，计划任务用 -Engine API。需要 DEEPSEEK_API_KEY，计划任务需要持久化到 Windows 用户环境并重新登录。默认 5 并发，最多 50。核对 config.json 的模型与价格。不要提交真实配置。
-- 两种模式均会发送原文片段。只投递可发送给对应模型的文件。DSH 的 token 栏使用输入输出 UTF-8 字节数作估算，费用按配置折算，无法反映内部推理和真实账单。API 模式按接口回传用量估算。建议同步设置提供方的硬限额。
+- 两种模式均会发送原文片段。只投递可发送给对应模型的文件。DSH 用量取自本次独立会话的 usage，费用按配置单价折算。API 模式按接口回传用量估算。建议同步设置提供方的硬限额。
 - 无 config.json 时使用 config.example.json。老配置会继承示例中的 scheduler 默认项，按需复制该节覆盖。默认累计 ¥20、1200 万 tokens，按数据库历史累计；每日 ¥5、300 万 tokens，按电脑本地日期更新。调度器在发出模型请求前预留额度。daily_pause 次日重试，budget_pause 需要核对用量和上限。不要通过删除数据库重置用量。
 
 ## 采集范围
@@ -59,7 +59,7 @@ python -m src.runner run --daemon --dsh --interval 600 --limit 15
 | 本地研报 | 将完整文件放入 inbox/fxbaogao、hibor、eastmoney、yanbaocool、robo、wind、ths、bloomberg、cninfo、other 等子目录。支持 PDF、HTML、MD、TXT，按来源标记并按内容去重。不会代登录这些平台。 |
 | 历史目录 | scheduler.catalog 默认 false。打开后读取仓库同级 factor-flow-benchmark/datasets/literature_catalog.json，缺少 PDF 时使用摘录卡片。仅使用可信目录，存在同级 factor-flow-benchmark/flow.py 时会加载其中的证据匹配代码。 |
 
-达到 200 篇待处理积压时暂停大批搜索。失败文章初次尝试后最多再试 3 次，扫描件标记 OCR_NEEDED。不同来源的同篇文章不保证语义去重。仅有摘要、线索或摘录的结果不能作为全文复现证据。
+达到 200 篇待处理积压时暂停大批搜索。失败文章初次尝试后最多再试 3 次，无可用文本且未识别出图片文字时标记 OCR_NEEDED。不同来源的同篇文章不保证语义去重。仅有摘要、线索或摘录的结果不能作为全文复现证据。
 
 ## 监控与产出
 
@@ -68,3 +68,14 @@ python -m src.runner run --daemon --dsh --interval 600 --limit 15
 - runs/state.sqlite 保存队列、因子和调用日志。runs/outputs/ 下有 factors_meta.csv、factors_ir.jsonl、blocked_records.jsonl、operator_gaps.jsonl。
 - 每天本地 18 时以后首次完成调度时写入 runs/daily-YYYY-MM-DD.md，当天后续更新。执行 `python -m src.runner export --with-report` 输出额外用量与周报草稿。
 - [DSH Skill](skill/quant-factor-miner/SKILL.md) 可用 scripts/install_dsh_skill.ps1 安装，覆盖同名文件前先备份。独立安装缺少外部基准数据时会跳过对应的回归测试。
+
+## 图片公式与用量核对
+
+在项目根目录运行一次 `powershell -ExecutionPolicy Bypass -File .\scripts\install_ocr.ps1`，下载并校验 [Tesseract 英文识别数据](https://github.com/tesseract-ocr/tessdata_best/blob/main/eng.traineddata)。默认使用本地 runs/tessdata，环境变量 TESSDATA_PREFIX 可指定已有目录。未安装时只读原生文字。识别在本机执行，送给模型的节选会包含识别文本。
+
+- PDF 前 60 页最多识别 12 幅较大图片或缺少文字的页面。英文 OCR 对公式符号、上下标、中文及矢量图有局限。已有纯文本缓存仍可补充识别，已完成的文献不会自动重跑。
+- 原生文字与 OCR 转写分开存储。对照原文页码检查输出目录 blocked_records.jsonl 的 E_OCR_REVIEW，重点核对运算符和小数。涉及图片的候选需人工复核。扫描页没有识别出文字时保留 OCR_NEEDED。
+- 使用已登录 DSH 的同一 Windows 用户运行。计划任务要求该用户已登录。headless 通过本地凭据服务登录，不保存密钥到项目。只读模式下 17 项工具保持禁用。
+- Python 3.14 及以上使用标准库 zstd，旧版 Python 需按 requirements.txt 安装 zstandard。支持 DSH v4 压缩会话。每次调用在唯一临时目录下执行，按目录定位对应会话，只累计 assistant/message 顶层 usage，忽略重复流事件。
+- telemetry.usage_source 中 dsh_session 为实测，legacy_estimate 为旧版本字节估算，unavailable 表示无可信用量（数值栏占位为 0，实际消耗未知）。累计预算保留历史记录，发起请求前仍会预留预算。费用按配置估算。DSH 内部推理长度可能超过预留，请另设服务端限额。
+- runs/status.json 出现 dsh_pause 时，missing_credential 需在同一账户重新登录，usage_unavailable 需核对会话保存路径、格式和用量。两者都会创建 runs/STOP。已发出的并发调用可能完成。排查完经确认再执行 `.\scripts\miner.ps1 resume -EnablePaid`。此命令会允许已安装的计划任务在下次触发时继续。

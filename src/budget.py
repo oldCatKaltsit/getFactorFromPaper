@@ -9,10 +9,13 @@ def usage(store):
                    coalesce(sum(case when date(created_at,'localtime')=date('now','localtime')
                                      then total_tokens end),0),
                    coalesce(sum(case when date(created_at,'localtime')=date('now','localtime')
-                                     then cost_rmb end),0)
+                                     then cost_rmb end),0),
+                   coalesce(sum(case when usage_source='dsh_session' then total_tokens end),0),
+                   coalesce(sum(case when usage_source='legacy_estimate' then total_tokens end),0),
+                   count(case when usage_source='unavailable' then 1 end)
             FROM telemetry
         """).fetchone()
-    return dict(zip(('tokens', 'rmb', 'daily_tokens', 'daily_rmb'), row))
+    return dict(zip(('tokens', 'rmb', 'daily_tokens', 'daily_rmb', 'dsh_tokens', 'legacy_estimate', 'unavailable'), row))
 
 
 class Budget:

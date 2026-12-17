@@ -20,6 +20,7 @@ from .hooks import (
     hook_record_telemetry,
     hook_validate_dsl,
     hook_verify_evidence,
+    requires_ocr_review,
     normalize_to_company_meta,
 )
 from .ingest import ingest_arxiv, ingest_catalog_seeds, ingest_inbox
@@ -50,6 +51,19 @@ def build_user_prompt(article: dict[str, Any], selected_pages: list[int], sliced
         f"本次精选高价值页码: {selected_pages}\n\n"
         f"=== 文献高价值原文片段 ===\n{sliced_text}"
     )
+
+
+def hold_ocr_candidate(store, article, candidate, doc):
+    if not requires_ocr_review(candidate, doc):
+        return False
+    store.record_blocked(
+        article_id=article["article_id"], work_id=article["work_id"],
+        factor_name=str(candidate.get("name_en") or candidate.get("name_cn") or ""),
+        error_code="E_OCR_REVIEW",
+        reason=f"请对照 P{candidate.get('definition_page', '?')} 的原图复核运算符、括号和参数",
+        raw_expr=str(candidate.get("formula_expr") or ""), payload=candidate,
+    )
+    return True
 
 
 class FactorMiningRunner:
@@ -88,6 +102,8 @@ class FactorMiningRunner:
         self.retry_limit = 3
 
     def _call(self, prompt, worker_id, run_id, article_id, stage):
+        if self._stop_event.is_set() or (self.guard and self.stop_file.exists()):
+            return None
         reservation = None
         if self.guard:
             reservation = self.guard.reserve(self.system_prompt, prompt)
@@ -97,12 +113,19 @@ class FactorMiningRunner:
                 return None
         try:
             resp = self.client.chat(self.system_prompt, prompt)
+            if resp.usage_source == "unavailable":
+                reason = "missing_credential" if resp.status == "missing_credential" else "usage_unavailable"
+                self._stop_event.set()
+                if self.guard:
+                    self.guard.reason = reason
+                    self.stop_file.touch()
             cost, tripped = hook_record_telemetry(
                 self.store, run_id=run_id, worker_id=worker_id, article_id=article_id,
                 stage=stage, model=resp.model, prompt_tokens=resp.prompt_tokens,
                 cached_tokens=resp.cached_tokens, completion_tokens=resp.completion_tokens,
                 latency_ms=resp.latency_ms, status=resp.status, pricing=self.pricing,
                 budget=self.budget, error_msg=resp.error_msg,
+                usage_source=resp.usage_source, session_id=resp.session_id,
             )
             return resp, cost, tripped
         finally:
@@ -158,6 +181,9 @@ class FactorMiningRunner:
                 self._budget_tripped = True
             self._stop_event.set()
 
+        if resp.status == "missing_credential":
+            self.store.update_article_status(article_id, "READY", error_msg=resp.error_msg)
+            return {"status": "paused", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
         if resp.status != "ok":
             self.store.update_article_status(
                 article_id, "FAILED", sha256=doc.sha256, page_count=doc.page_count,
@@ -197,6 +223,9 @@ class FactorMiningRunner:
         for cand in parsed.get("factors") or []:
             if not isinstance(cand, dict):
                 continue
+            if hold_ocr_candidate(self.store, article, cand, doc):
+                blocked += 1
+                continue
             ev = hook_verify_evidence(cand, doc)
             dsl = hook_validate_dsl(self.checker, cand)
 
@@ -215,6 +244,10 @@ class FactorMiningRunner:
                 r_resp, r_cost, r_tripped = repair
                 tokens_used += r_resp.prompt_tokens + r_resp.completion_tokens
                 cost_used += r_cost
+                if r_resp.status == "missing_credential":
+                    self.store.update_article_status(article_id, "READY", error_msg=r_resp.error_msg)
+                    return {"status": "paused", "accepted": accepted, "blocked": blocked,
+                            "gaps": gaps, "tokens": tokens_used, "cost": cost_used}
                 if r_tripped:
                     with self._stats_lock:
                         self._budget_tripped = True
@@ -518,6 +551,9 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
                     blocked += 1
             for cand in parsed.get("factors") or []:
                 if not isinstance(cand, dict):
+                    continue
+                if hold_ocr_candidate(store, art, cand, doc):
+                    blocked += 1
                     continue
                 ev = hook_verify_evidence(cand, doc)
                 dsl = hook_validate_dsl(checker, cand)

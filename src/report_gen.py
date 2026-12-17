@@ -48,7 +48,10 @@ def generate_usage_report(store: StateStore, output_dir: Path) -> Path:
 
     lines = [
         "# AI 使用时长与 Token 支出损耗报告",
-        "> dsh-headless-estimate 按提示和返回的 UTF-8 字节数估算，无法读取 DSH 内部用量。混合统计仅供规划，请核对真实账单。",
+        "> DSH 实测取自会话 usage，累计含历史估算。金额按配置折算，请核对真实账单。",
+        f"> DSH 实测 {sum(t['total_tokens'] for t in telem if t['usage_source']=='dsh_session'):,} tokens，"
+        f"历史字节估算 {sum(t['total_tokens'] for t in telem if t['usage_source']=='legacy_estimate'):,}，"
+        f"缺少用量 {sum(t['usage_source']=='unavailable' for t in telem)} 次。",
         "",
         f"> 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | 数据源：`{store.db_path.name}`",
         "",
@@ -104,6 +107,7 @@ def generate_usage_report(store: StateStore, output_dir: Path) -> Path:
             "E_LOOKAHEAD": "疑似未来函数（如 delay 步长 < 0）",
             "E_AXIS": "交易日轴与财报报告期轴混用",
             "E_SCHEMA": "18 字段元数据不完整或枚举非法",
+            "E_OCR_REVIEW": "图片公式待人工核对",
             "E_OCR_NEEDED": "扫描版 PDF 无文本层，0 Token 跳过待 OCR",
         }
         for code, cnt in err_counts.most_common():
@@ -151,7 +155,7 @@ def generate_weekly_report_draft(store: StateStore, output_dir: Path) -> Path:
         "   - 常量层（0 Token）：arXiv `q-fin` + 种子库 + `inbox/` 三路采集、SQLite `SHA-256` 状态机去重与断点续传、高价值页切片（省 70%+ 输入 Token）、4 道确定性校验 Hooks、7×24 守护轮询与 ¥20 预算熔断器。",
         "   - 变量层（DeepSeek API + 版本化 Prompt + `dsh` Skill）：仅将高价值原文切片交给并发无状态 Agent 抽取标准 DSL 与 18 字段元数据，共享固定前缀触发 DeepSeek 缓存降本。",
         "2. **修复原仓库 3 个关键断链 Bug**：",
-        "   - 修复 Windows 无 `pdftotext` 导致 PDF 无法解析的问题（补齐 `PyMuPDF` 兜底 + HTML 清洗 + 扫描件 0 Token 自动跳过）；",
+        "   - 修复 Windows 无 `pdftotext` 导致 PDF 无法解析的问题（补齐 `PyMuPDF` 兜底 + HTML 清洗 + 英文图片 OCR 与候选复核）；",
         "   - 解决大模型输出自由 Python 代码或臆造公式的问题（通过递归下降 DSL AST 校验 Hook 拦截 `E_SYNTAX`/`E_LOOKAHEAD`/`E_BAD_PARAM`/`E_AXIS`，并将 `E_UNKNOWN_OP` 自动转为算子缺口需求单）；",
         "   - 解决本地模型切换耦合问题（纯标准库 OpenAI 兼容客户端，拿到本地 DeepSeek 1214 账号后改配置 2 行无缝切换）。",
         "3. **当前阶段产出**：",
@@ -167,11 +171,12 @@ def generate_weekly_report_draft(store: StateStore, output_dir: Path) -> Path:
         "## 5. AI 使用时长与 Token 支出损耗",
         f"- 最高并发 Agent 数：**{max_w}**",
         f"- 累计墙钟耗时：**{_fmt_sec(total_wall_sec)}** ｜ 累计 AI 推理算力时长：**{_fmt_sec(sum_ai_sec)}**",
-        f"- 累计总 Token 损耗：**{total_tokens:,}** ｜ 估算费用：**¥{total_cost:.4f}**",
+        f"- 累计 Token（含历史估算）：**{total_tokens:,}** ｜ 估算费用：**¥{total_cost:.4f}**",
+        f"- DSH 实测 {sum(t['total_tokens'] for t in telem if t['usage_source']=='dsh_session'):,} tokens，缺少用量 {sum(t['usage_source']=='unavailable' for t in telem)} 次。",
         "- 详细分批次压测、缓存命中率、单因子成本及错误码分布见同目录 `usage_report.md`（可直接粘贴进本节）。",
         "",
         "## 6. 还有什么不足和有待完成的部分",
-        "1. 扫描版纯图片研报 PDF 目前只做了 0 Token 自动隔离（`OCR_NEEDED`），尚未接入局部 OCR 流水线；",
+        "1. 英文 OCR 可能误读上下标和运算符。图片候选须复核，未识别出的扫描件待处理。",
         "2. 券商研报目前主要通过 `inbox/` 投递或公开摘要导入，缺少合规公开研报页面的定时增量适配器；",
         "3. 已入库因子均为 `C` 级（文献抽取），尚未对接下游 `factor_engine` 跑真实 A 股面板的八门/九道验真。",
         "",

@@ -10,6 +10,8 @@ def render(data):
         ('状态', data['phase']), ('完成文献', data['queue'].get('DONE', 0)),
         ('候选因子', data['candidates']), ('已核验证据', data['verified']),
         ('失败文献', data['queue'].get('FAILED', 0)),
+        ('DSH 实测 tokens', data['spend']['dsh_tokens']),
+        ('用量缺失次数', data['spend']['unavailable']),
         ('今日估算 ¥', round(data['spend']['daily_rmb'], 3))))
     detail = html.escape(json.dumps(data, ensure_ascii=False, indent=2))
     return f"""<!doctype html><html lang="zh"><meta charset="utf-8">
@@ -20,5 +22,5 @@ def render(data):
     background:white;border-radius:12px}}strong{{display:block;font-size:24px;color:#00685e}}
     pre{{overflow:auto;font-size:14px}}</style><h1>论文因子提取</h1>
     <p>最近更新 {data['updated']} · 每分钟刷新。长时间无更新请检查计划任务。</p>
-    <main>{cards}</main><p>DSH 用量按文本字节估算，费用请以实际账单为准。候选因子未经回测。</p>
+    <main>{cards}</main><p>DSH 实测只统计会话 usage，累计预算含旧版估算，费用请以实际账单为准。候选因子未经回测。</p>
     <pre>{detail}</pre></html>"""

@@ -156,6 +156,12 @@ class StateStore:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(telemetry)")}
+            if "usage_source" not in columns:
+                self._conn.execute("ALTER TABLE telemetry ADD COLUMN usage_source TEXT NOT NULL DEFAULT 'legacy'")
+                self._conn.execute("UPDATE telemetry SET usage_source='legacy_estimate' WHERE model='dsh-headless-estimate'")
+            if "session_id" not in columns:
+                self._conn.execute("ALTER TABLE telemetry ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.commit()
 
@@ -394,6 +400,8 @@ class StateStore:
         latency_ms: float,
         status: str,
         error_msg: str = "",
+        usage_source: str = "api",
+        session_id: str = "",
     ) -> None:
         total = prompt_tokens + completion_tokens
         with self.transaction() as conn:
@@ -401,13 +409,13 @@ class StateStore:
                 """INSERT INTO telemetry(
                     run_id, worker_id, article_id, stage, model,
                     prompt_tokens, cached_tokens, completion_tokens, total_tokens,
-                    cost_rmb, latency_ms, status, error_msg, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    cost_rmb, latency_ms, status, error_msg, created_at, usage_source, session_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id, worker_id, article_id, stage, model,
                     prompt_tokens, cached_tokens, completion_tokens, total,
                     round(cost_rmb, 6), round(latency_ms, 2),
-                    status, error_msg, utc_now(),
+                    status, error_msg, utc_now(), usage_source, session_id,
                 ),
             )
 

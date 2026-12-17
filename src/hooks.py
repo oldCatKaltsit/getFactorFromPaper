@@ -52,11 +52,28 @@ def build_factor_id(article: dict[str, Any], name_en: str, name_cn: str) -> str:
 # ---------------------------------------------------------------------------
 # Hook 1: Evidence Grounding & Metric Verification (reuses benchmark/flow.py)
 # ---------------------------------------------------------------------------
+def requires_ocr_review(candidate, doc):
+    if "ocr" in str(candidate.get("evidence_source", "")).lower():
+        return True
+    if not doc.ocr_pages:
+        return False
+    quote = compact(str(candidate.get("definition_quote") or ""))
+    if quote and any(quote in compact(txt) for txt in doc.ocr_pages.values()):
+        return True
+    result = compact(str(candidate.get("result_quote") or ""))
+    # Never promote an OCR-only quote via fuzzy prefix matching.
+    return (not quote or not any(quote in compact(pg) for pg in doc.pages)
+            or (bool(result) and not any(result in compact(pg) for pg in doc.pages)))
+
+
 def hook_verify_evidence(
     candidate: dict[str, Any],
     doc: ParsedDocument,
 ) -> EvidenceCheckResult:
     """Verify definition_quote and optional IC/ICIR metric against source document."""
+    if requires_ocr_review(candidate, doc):
+        return EvidenceCheckResult(verified=False, quote_matched=False, metric_matched=None,
+                                   notes="E_OCR_REVIEW")
     def_quote = (candidate.get("definition_quote") or "").strip()
     def_page = candidate.get("definition_page")
     res_quote = (candidate.get("result_quote") or "").strip()
@@ -344,6 +361,8 @@ def hook_record_telemetry(
     pricing: dict[str, float],
     budget: dict[str, float],
     error_msg: str = "",
+    usage_source: str = "api",
+    session_id: str = "",
 ) -> tuple[float, bool]:
     """Record one LLM call and return (cost_rmb, budget_tripped)."""
     cost = compute_cost_rmb(prompt_tokens, cached_tokens, completion_tokens, pricing)
@@ -359,7 +378,7 @@ def hook_record_telemetry(
         cost_rmb=cost,
         latency_ms=latency_ms,
         status=status,
-        error_msg=error_msg,
+        error_msg=error_msg, usage_source=usage_source, session_id=session_id,
     )
     total_tokens, total_cost = store.get_total_spend()
     max_cost = float(budget.get("max_cost_rmb", 20.0))

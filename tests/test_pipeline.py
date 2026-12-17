@@ -211,7 +211,7 @@ class Test50WayConcurrencyAndBudgetBreaker(unittest.TestCase):
                 self.assertGreaterEqual(stats["factors_accepted"], 40)
 
                 # Verify 18-column CSV exact parity with official sample CSV
-                sample_csv = ROOT / "factorFormat" / "metadata_header.csv"
+                sample_csv = ROOT / "factorFormat" / "factor_QAPI33_log_price_meta.csv"
                 with sample_csv.open("r", encoding="utf-8-sig") as f:
                     official_header = next(csv.reader(f))
 

@@ -74,7 +74,7 @@ def daily(store, folder, hour, now):
           f'- 拦截 {values[2]} 条，模型调用记录 {values[3]} 条。\n'
           f'- 累计材料分布（PDF 仅指文件格式） {coverage}。\n'
           f'- 今日 {totals["daily_tokens"]:,} tokens，估算 ¥{totals["daily_rmb"]:.4f}。\n'
-          f'- DSH 按输入输出字节估算，含 DSH 的统计不代表实际用量。累计估算 ¥{totals["rmb"]:.4f}。以上为候选，不代表回测结果。\n')
+          f'- DSH 会话累计 {totals["dsh_tokens"]:,} tokens，历史字节估算 {totals["legacy_estimate"]:,}，缺用量 {totals["unavailable"]} 次。累计估算 ¥{totals["rmb"]:.4f}。以上为候选，不代表回测结果。\n')
 
 
 class Scheduler:
@@ -223,6 +223,8 @@ class Scheduler:
         phase = 'degraded' if self.errors else 'idle'
         if reason:
             phase = 'daily_pause' if reason.startswith('daily') else 'budget_pause'
+        if reason in ("missing_credential", "usage_unavailable"):
+            return self.status("dsh_pause", pause_reason=reason)
         return self.status(phase, budget_reason=reason)
 
 
@@ -233,7 +235,7 @@ def serve(args, config):
     workers = args.workers if args.workers is not None else cfg['workers']
     if args.dsh:
         workers = min(workers, 2) if args.workers else 1
-        config['provider']['name'] = 'dsh-headless-estimate'
+        config['provider']['name'] = 'dsh-headless'
     limit = args.limit if args.limit is not None else cfg['batch_size']
     if not (1 <= workers <= 50 and limit > 0 and args.interval >= 1 and
             1 <= cfg['search_results'] <= 1000 and cfg['search_hours'] > 0 and
@@ -281,7 +283,7 @@ def serve(args, config):
             with (folder / f'cycles-{datetime.now():%Y-%m}.jsonl').open('a', encoding='utf8') as log:
                 log.write(json.dumps(state, ensure_ascii=False) + '\n')
             print(json.dumps(state, ensure_ascii=True), flush=True)
-            if state['phase'] == 'budget_pause' or (args.max_cycles and cycle >= args.max_cycles):
+            if state['phase'] in ('budget_pause', 'dsh_pause') or (args.max_cycles and cycle >= args.max_cycles):
                 return 0
             end = time.monotonic() + args.interval
             while time.monotonic() < end and not (folder / 'STOP').exists():
