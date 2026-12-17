@@ -408,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--daemon", action="store_true", help="Run 7x24 continuous loop")
     p_run.add_argument("--interval", type=int, default=1800, help="Daemon poll interval in seconds")
     p_run.add_argument("--max-cycles", type=int, default=0, help="Stop daemon after N cycles (0=infinite)")
+    p_run.add_argument("--duration-minutes", type=float, default=0.0, help="Stop daemon cleanly after N minutes and export report (0=unlimited)")
 
     p_exp = sub.add_parser("export", help="Export CSV, IR JSONL, blocked records, gaps, and reports")
     p_exp.add_argument("--with-report", action="store_true")

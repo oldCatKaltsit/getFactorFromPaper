@@ -162,7 +162,7 @@ class Scheduler:
             keyword = keys[s.get('keyword', 0) % len(keys)]
             offsets = s.setdefault('offsets', {})
             offset = offsets.get(keyword, 0)
-            time.sleep(3.1)
+            time.sleep(6.0)
             self.progress()
             ok = self.attempt('history', lambda: search([keyword], offset, count - n))
             if ok:
@@ -267,8 +267,12 @@ def serve(args, config):
                                     cache_dir=args.cache, output_dir=args.output, max_workers=workers)
         job = Scheduler(runner, folder, cfg, args.offline or args.mock)
         job.collect_only = args.collect_only
+        duration_min = float(getattr(args, "duration_minutes", 0.0) or 0.0)
+        deadline = (time.monotonic() + duration_min * 60.0) if duration_min > 0 else None
         cycle = 0
         while not (folder / 'STOP').exists():
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             cycle += 1
             try:
                 state = job.cycle(limit)
@@ -285,8 +289,19 @@ def serve(args, config):
             print(json.dumps(state, ensure_ascii=True), flush=True)
             if state['phase'] in ('budget_pause', 'dsh_pause') or (args.max_cycles and cycle >= args.max_cycles):
                 return 0
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             end = time.monotonic() + args.interval
+            if deadline is not None:
+                end = min(end, deadline)
             while time.monotonic() < end and not (folder / 'STOP').exists():
                 time.sleep(min(2, max(0, end - time.monotonic())))
+        if deadline is not None and time.monotonic() >= deadline:
+            from .hooks import hook_export_outputs
+            from .report_gen import generate_all_reports
+            hook_export_outputs(store, args.output)
+            generate_all_reports(store, args.output)
+            job.status('completed')
+            return 0
         job.status('stopped')
     return 0

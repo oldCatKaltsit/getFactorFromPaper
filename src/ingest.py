@@ -23,6 +23,26 @@ def _http_get(url: str, timeout: int = 30) -> bytes:
         return resp.read()
 
 
+def _http_get_retry(url: str, *, timeout: int = 30, retries: int = 2, base_wait: float = 12.0, on_progress=None) -> bytes:
+    """Retry transient HTTP 429/503 responses politely (skipped when retries <= 0)."""
+    for attempt in range(retries + 1):
+        try:
+            return _http_get(url, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503) and attempt < retries:
+                hdr = (exc.headers or {}).get("Retry-After", "")
+                wait_s = max(base_wait * (attempt + 1), float(hdr) if str(hdr).isdigit() else 0.0)
+                wait_s = min(wait_s, 60.0)
+                end = time.monotonic() + wait_s
+                while time.monotonic() < end:
+                    if on_progress:
+                        on_progress()
+                    time.sleep(min(2.0, max(0.0, end - time.monotonic())))
+                continue
+            raise
+    raise RuntimeError("unreachable")
+
+
 def ingest_arxiv(
     store: StateStore,
     download_dir: Path,
@@ -51,7 +71,11 @@ def ingest_arxiv(
         }
     )
     api_url = f"https://export.arxiv.org/api/query?{params}"
-    xml_bytes = _http_get(api_url, timeout=30)
+    xml_bytes = (
+        _http_get_retry(api_url, timeout=30, retries=2, base_wait=12.0, on_progress=on_progress)
+        if delay_sec > 0
+        else _http_get(api_url, timeout=30)
+    )
     root = ET.fromstring(xml_bytes)
 
     added = 0

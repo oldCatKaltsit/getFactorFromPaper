@@ -33,8 +33,8 @@
     "syntax_repair_retries": 1
   },
   "budget": {
-    "max_cost_rmb": 20,
-    "max_total_tokens": 12000000
+    "max_cost_rmb": 100.0,
+    "max_total_tokens": 60000000
   },
   "ingest": {
     "arxiv_categories": [
@@ -54,14 +54,14 @@
     "max_chars_per_doc": 14000
   },
   "scheduler": {
-    "search_hours": 2,
+    "search_hours": 0.5,
     "search_results": 100,
     "history_pages": 10,
     "workers": 5,
     "batch_size": 50,
     "retries": 3,
-    "daily_rmb": 5,
-    "daily_tokens": 3000000,
+    "daily_rmb": 100.0,
+    "daily_tokens": 60000000,
     "report_hour": 18,
     "max_backlog": 200,
     "crossref_results": 20,
