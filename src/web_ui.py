@@ -227,8 +227,17 @@ class ProcessManager:
         return "\n".join(lines[-max_lines:])
 
 
+def _mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "****"
+    return f"{s[:3]}****{s[-4:]}"
+
+
 def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
-    """Return UI-editable budget/scheduler/console settings without exposing any API secrets."""
+    """Return UI-editable budget/scheduler/console settings without exposing raw API secrets."""
     base = json.loads(example_path.read_text(encoding="utf-8"))
     cur = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
     budget = {**base.get("budget", {}), **cur.get("budget", {})}
@@ -242,6 +251,8 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
         **cur.get("console_defaults", {}),
     }
     prov = {**base.get("provider", {}), **cur.get("provider", {})}
+    file_key = str(prov.get("api_key") or "")
+    env_key = str(os.environ.get(prov.get("api_key_env", "DEEPSEEK_API_KEY")) or "")
     return {
         "budget": {
             "max_cost_rmb": float(budget.get("max_cost_rmb", 100.0)),
@@ -270,9 +281,10 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
         "provider_info": {
             "name": prov.get("name", "deepseek-api"),
             "model": prov.get("model", "deepseek-flash"),
-            "base_url": prov.get("base_url", ""),
-            "has_api_key_in_file": bool(prov.get("api_key")),
-            "has_api_key_in_env": bool(os.environ.get(prov.get("api_key_env", "DEEPSEEK_API_KEY"))),
+            "base_url": prov.get("base_url", "https://api.deepseek.com/v1"),
+            "has_api_key_in_file": bool(file_key),
+            "has_api_key_in_env": bool(env_key),
+            "api_key_masked": _mask_secret(file_key or env_key),
         },
     }
 
@@ -287,6 +299,7 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
     b_in = payload.get("budget") or {}
     s_in = payload.get("scheduler") or {}
     c_in = payload.get("console_defaults") or {}
+    p_in = payload.get("provider") or {}
 
     def _num(val: Any, lo: float, hi: float, name: str, as_int: bool = False) -> float | int:
         try:
@@ -344,6 +357,24 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         cdef["interval"] = _num(c_in["interval"], 10, 86400, "interval", as_int=True)
     if "duration_minutes" in c_in:
         cdef["duration_minutes"] = _num(c_in["duration_minutes"], 0.0, 10080.0, "duration_minutes")
+
+    prov = data.setdefault("provider", {})
+    if "base_url" in p_in:
+        bu = str(p_in["base_url"] or "").strip()
+        if bu:
+            if not (bu.startswith("http://") or bu.startswith("https://")):
+                raise ValueError("base_url 必须以 http:// 或 https:// 开头")
+            prov["base_url"] = bu.rstrip("/")
+    if "model" in p_in:
+        mdl = str(p_in["model"] or "").strip()
+        if mdl:
+            prov["model"] = mdl
+    if p_in.get("clear_api_key"):
+        prov.pop("api_key", None)
+    elif "api_key" in p_in:
+        key_val = str(p_in["api_key"] or "").strip()
+        if key_val:
+            prov["api_key"] = key_val
 
     tmp = config_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -554,11 +585,14 @@ INDEX_HTML = r"""<!doctype html>
   .form-group { margin-bottom: 12px; }
   .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-  input[type="number"], select {
+  input[type="number"], input[type="text"], input[type="password"], select {
     width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
     background: var(--bg); color: var(--text); font-family: var(--mono); font-size: 13px;
   }
-  input[type="number"]:focus, select:focus { outline: none; border-color: var(--accent); }
+  input[type="number"]:focus, input[type="text"]:focus, input[type="password"]:focus, select:focus { outline: none; border-color: var(--accent); }
+  .key-row { display: flex; gap: 6px; align-items: center; }
+  .key-row input { flex: 1; }
+  .key-row button { padding: 7px 9px; font-size: 12px; white-space: nowrap; }
   .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .chip {
     font-size: 11px; padding: 3px 8px; border-radius: 5px; background: var(--panel-2);
@@ -797,13 +831,44 @@ INDEX_HTML = r"""<!doctype html>
             <label for="engine">执行引擎</label>
             <select id="engine" onchange="onEngineChange()">
               <option value="DSH">DSH 本机内置 (1214, 1-2并发)</option>
-              <option value="API">DeepSeek API (1-50并发)</option>
+              <option value="API">DeepSeek API / 本地1214 (1-50并发)</option>
             </select>
           </div>
           <div>
             <label for="workers">并发 Worker 数</label>
             <input id="workers" type="number" step="1" min="1" max="50" />
           </div>
+        </div>
+      </div>
+
+      <div class="form-group" id="apiConfigBox" style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span style="font-size:12px;font-weight:600;">🔑 API 接口与密钥（仅存于本地 config.json）</span>
+          <span id="keyStatusBadge" style="font-size:11px;font-family:var(--mono);color:var(--muted);">未配置</span>
+        </div>
+        <div class="form-group" style="margin-bottom:8px;">
+          <label for="api_key">API Key（留空则保持已存密钥不变）</label>
+          <div class="key-row">
+            <input id="api_key" type="password" autocomplete="off" placeholder="sk-..." />
+            <button type="button" onclick="toggleKeyVis()" title="显示/隐藏">👁</button>
+            <button type="button" onclick="testApiConn()" title="发一条最小请求验证连通性">测试</button>
+            <button type="button" class="danger" onclick="clearApiKey()" title="清除本地保存的 Key">清除</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="base_url">Base URL</label>
+            <input id="base_url" type="text" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div>
+            <label for="model_name">模型名 (Model)</label>
+            <input id="model_name" type="text" placeholder="deepseek-flash" />
+          </div>
+        </div>
+        <div class="presets">
+          <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-flash')">官方 DeepSeek Flash (1214)</span>
+          <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-chat')">官方 deepseek-chat</span>
+          <span class="chip" onclick="setProviderPreset('http://127.0.0.1:8000/v1', 'deepseek-v4.1-flash-1214')">本地 1214 模板</span>
         </div>
       </div>
 
@@ -1062,7 +1127,46 @@ function onEngineChange() {
   }
 }
 
+function setProviderPreset(url, mdl) {
+  $('base_url').value = url;
+  $('model_name').value = mdl;
+}
+
+function toggleKeyVis() {
+  const el = $('api_key');
+  el.type = el.type === 'password' ? 'text' : 'password';
+}
+
+async function clearApiKey() {
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify({ provider: { clear_api_key: true } }) });
+    $('api_key').value = '';
+    showToast('已清除本地 config.json 中保存的 API Key。', true);
+    await loadConfig();
+  } catch (e) {
+    showToast('清除失败: ' + e.message, false);
+  }
+}
+
+async function testApiConn() {
+  const ok = await saveConfig();
+  if (!ok) return;
+  showToast('正在发送最小探针测试 API 连通性...', true);
+  try {
+    const res = await api('/api/control/test-api', { method: 'POST', body: '{}' });
+    showToast(`✓ 连通成功！模型=${res.model}，耗时=${res.latency_ms}ms，返回Token=${res.tokens}`, true);
+  } catch (e) {
+    showToast('连通失败: ' + e.message, false);
+  }
+}
+
 function gatherPayload() {
+  const prov = {
+    base_url: ($('base_url').value || '').trim(),
+    model: ($('model_name').value || '').trim(),
+  };
+  const key = ($('api_key').value || '').trim();
+  if (key) prov.api_key = key;
   return {
     budget: {
       max_cost_rmb: Number($('max_cost_rmb').value),
@@ -1083,7 +1187,8 @@ function gatherPayload() {
       limit: Number($('limit').value),
       interval: Number($('interval').value),
       duration_minutes: Number($('duration_minutes').value),
-    }
+    },
+    provider: prov,
   };
 }
 
@@ -1115,13 +1220,21 @@ async function loadConfig() {
   $('duration_minutes').value = cfg.console_defaults.duration_minutes;
   onEngineChange();
   const p = cfg.provider_info;
-  $('providerHint').textContent = `模型: ${p.model} | API Key: ${(p.has_api_key_in_file || p.has_api_key_in_env) ? '已配置' : '未配置(可用DSH)'}`;
+  $('base_url').value = p.base_url || 'https://api.deepseek.com/v1';
+  $('model_name').value = p.model || 'deepseek-flash';
+  $('api_key').value = '';
+  const hasKey = p.has_api_key_in_file || p.has_api_key_in_env;
+  $('keyStatusBadge').textContent = hasKey ? `已配置 ${p.api_key_masked || '****'}` : '未配置(可用DSH)';
+  $('keyStatusBadge').style.color = hasKey ? '#86efac' : 'var(--muted)';
+  $('providerHint').textContent = `模型: ${p.model} | API Key: ${hasKey ? '已配置' : '未配置(可用DSH)'}`;
 }
 
 async function saveConfig() {
   try {
     await api('/api/config', { method: 'POST', body: JSON.stringify(gatherPayload()) });
-    showToast('配置已保存到 config.json（下次及运行中检查生效）', true);
+    $('api_key').value = '';
+    await loadConfig();
+    showToast('配置已保存至本地 config.json（不回传明文，且已纳入 .gitignore 隔离）', true);
     await refreshStatus();
     return true;
   } catch (e) {
@@ -1397,6 +1510,26 @@ def make_handler(
                     cur["next_reports"] = 0
                     sched_path.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
                     self._send_json({"ok": True, "schedule": cur})
+                    return
+                if path == "/api/control/test-api":
+                    from .llm_client import OpenAICompatClient
+
+                    cfg_loaded = load_config(config_path if config_path.is_file() else None)
+                    client = OpenAICompatClient.from_config(cfg_loaded)
+                    client.max_tokens = 16
+                    client.response_format_json = False
+                    client.timeout_sec = 20
+                    resp = client.chat("Reply with OK only.", "ping")
+                    if resp.status != "ok":
+                        raise RuntimeError(resp.error_msg or resp.status)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "model": resp.model,
+                            "latency_ms": round(resp.latency_ms, 1),
+                            "tokens": resp.prompt_tokens + resp.completion_tokens,
+                        }
+                    )
                     return
                 if path == "/api/control/export":
                     with StateStore(db_path) as store:

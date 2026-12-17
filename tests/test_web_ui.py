@@ -93,6 +93,33 @@ class TestWebConsole(unittest.TestCase):
         # Ensure secret api_key on disk was untouched
         persisted = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted["provider"]["api_key"], "sk-TOP-SECRET-DO-NOT-LEAK-9999")
+        self.assertEqual(updated["provider_info"]["api_key_masked"], "sk-****9999")
+
+        # Update api_key, base_url, model via UI and verify masked response + persistence
+        code3, raw3 = self._req(
+            "/api/config",
+            {
+                "provider": {
+                    "api_key": "sk-NEW-KEY-ABCDEF1234",
+                    "base_url": "http://127.0.0.1:8000/v1/",
+                    "model": "deepseek-v4.1-flash-1214",
+                }
+            },
+        )
+        self.assertEqual(code3, 200)
+        self.assertNotIn("sk-NEW-KEY-ABCDEF1234", raw3)
+        upd3 = json.loads(raw3)
+        self.assertEqual(upd3["provider_info"]["api_key_masked"], "sk-****1234")
+        self.assertEqual(upd3["provider_info"]["base_url"], "http://127.0.0.1:8000/v1")
+        self.assertEqual(upd3["provider_info"]["model"], "deepseek-v4.1-flash-1214")
+        persisted2 = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted2["provider"]["api_key"], "sk-NEW-KEY-ABCDEF1234")
+
+        # Clear api_key via UI
+        code4, raw4 = self._req("/api/config", {"provider": {"clear_api_key": True}})
+        self.assertEqual(code4, 200)
+        self.assertFalse(json.loads(raw4)["provider_info"]["has_api_key_in_file"])
+        self.assertNotIn("api_key", json.loads(self.cfg_path.read_text(encoding="utf-8"))["provider"])
 
     def test_config_rejects_invalid_bounds(self) -> None:
         code, _ = self._req("/api/config", {"scheduler": {"daily_rmb": -5}})
