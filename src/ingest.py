@@ -13,7 +13,7 @@ from typing import Any
 
 from .db import StateStore, sha256_bytes, sha256_text
 
-USER_AGENT = "agentParaSearch/1.0 (quant factor research; polite crawler)"
+USER_AGENT = "agentParaSearch/1.0 (https://github.com/oldCatKaltsit/getFactorFromPaper; mailto:quant-research@agentmatrix.local)"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 
 

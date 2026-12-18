@@ -177,6 +177,8 @@ class TestWebConsole(unittest.TestCase):
                     "api_key": "sk-NEW-KEY-ABCDEF1234",
                     "base_url": "http://127.0.0.1:8000/v1/",
                     "model": "deepseek-v4.1-flash-1214",
+                    "verify_ssl": False,
+                    "bypass_proxy": True,
                 }
             },
         )
@@ -186,6 +188,8 @@ class TestWebConsole(unittest.TestCase):
         self.assertEqual(upd3["provider_info"]["api_key_masked"], "sk-****1234")
         self.assertEqual(upd3["provider_info"]["base_url"], "http://127.0.0.1:8000/v1")
         self.assertEqual(upd3["provider_info"]["model"], "deepseek-v4.1-flash-1214")
+        self.assertFalse(upd3["provider_info"]["verify_ssl"])
+        self.assertTrue(upd3["provider_info"]["bypass_proxy"])
         persisted2 = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted2["provider"]["api_key"], "sk-NEW-KEY-ABCDEF1234")
 

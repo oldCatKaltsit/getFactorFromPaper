@@ -289,6 +289,8 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
             "name": prov.get("name", "deepseek-api"),
             "model": prov.get("model", "deepseek-flash"),
             "base_url": prov.get("base_url", "https://api.deepseek.com/v1"),
+            "verify_ssl": bool(prov.get("verify_ssl", True)),
+            "bypass_proxy": bool(prov.get("bypass_proxy", False)),
             "has_api_key_in_file": bool(file_key),
             "has_api_key_in_env": bool(env_key),
             "api_key_masked": _mask_secret(file_key or env_key),
@@ -380,6 +382,10 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         mdl = str(p_in["model"] or "").strip()
         if mdl:
             prov["model"] = mdl
+    if "verify_ssl" in p_in:
+        prov["verify_ssl"] = bool(p_in["verify_ssl"])
+    if "bypass_proxy" in p_in:
+        prov["bypass_proxy"] = bool(p_in["bypass_proxy"])
     if p_in.get("clear_api_key"):
         prov.pop("api_key", None)
     elif "api_key" in p_in:
@@ -1408,9 +1414,17 @@ INDEX_HTML = r"""<!doctype html>
           </div>
         </div>
         <div class="presets">
-          <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-flash')">官方 DeepSeek Flash (1214)</span>
-          <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-chat')">官方 deepseek-chat</span>
-          <span class="chip" onclick="setProviderPreset('http://127.0.0.1:8000/v1', 'deepseek-v4.1-flash-1214')">本地 1214 模板</span>
+          <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-flash', true, false)">官方 DeepSeek Flash (1214)</span>
+          <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-chat', true, false)">官方 deepseek-chat</span>
+          <span class="chip" onclick="setProviderPreset('http://127.0.0.1:8000/v1', 'deepseek-v4.1-flash-1214', false, true)">本地 1214 模板</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;">
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);font-size:12px;">
+            <input id="allow_self_signed_ssl" type="checkbox" /> 允许自签名 HTTPS 证书（内网网关）
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);font-size:12px;">
+            <input id="bypass_proxy" type="checkbox" /> 直连该接口（绕过本机代理）
+          </label>
         </div>
       </div>
 
@@ -2394,9 +2408,11 @@ function onEngineChange() {
   }
 }
 
-function setProviderPreset(url, mdl) {
+function setProviderPreset(url, mdl, verifySsl = true, bypassProxy = false) {
   $('base_url').value = url;
   $('model_name').value = mdl;
+  $('allow_self_signed_ssl').checked = !verifySsl;
+  $('bypass_proxy').checked = !!bypassProxy;
 }
 
 function toggleKeyVis() {
@@ -2431,6 +2447,8 @@ function gatherPayload() {
   const prov = {
     base_url: ($('base_url').value || '').trim(),
     model: ($('model_name').value || '').trim(),
+    verify_ssl: !$('allow_self_signed_ssl').checked,
+    bypass_proxy: !!$('bypass_proxy').checked,
   };
   const key = ($('api_key').value || '').trim();
   if (key) prov.api_key = key;
@@ -2494,6 +2512,8 @@ async function loadConfig() {
   const p = cfg.provider_info;
   $('base_url').value = p.base_url || 'https://api.deepseek.com/v1';
   $('model_name').value = p.model || 'deepseek-flash';
+  $('allow_self_signed_ssl').checked = p.verify_ssl === false;
+  $('bypass_proxy').checked = !!p.bypass_proxy;
   $('api_key').value = '';
   const hasKey = p.has_api_key_in_file || p.has_api_key_in_env;
   $('keyStatusBadge').textContent = hasKey ? `已配置 ${p.api_key_masked || '****'}` : '未配置(可用DSH)';
@@ -2874,7 +2894,8 @@ def make_handler(
                     client = OpenAICompatClient.from_config(cfg_loaded)
                     client.max_tokens = 16
                     client.response_format_json = False
-                    client.timeout_sec = 20
+                    client.timeout_sec = 30
+                    client.max_retries = 0
                     resp = client.chat("Reply with OK only.", "ping")
                     if resp.status != "ok":
                         raise RuntimeError(resp.error_msg or resp.status)

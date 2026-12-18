@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import ssl
 import threading
 import time
 import urllib.error
@@ -68,6 +69,8 @@ class OpenAICompatClient:
         rps: float = 25.0,
         max_retries: int = 3,
         retry_backoff_sec: float = 1.5,
+        verify_ssl: bool = True,
+        bypass_proxy: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -79,6 +82,8 @@ class OpenAICompatClient:
         self.limiter = RateLimiter(rps)
         self.max_retries = max_retries
         self.retry_backoff_sec = retry_backoff_sec
+        self.verify_ssl = bool(verify_ssl)
+        self.bypass_proxy = bool(bypass_proxy)
 
     @classmethod
     def from_config(cls, config: dict[str, Any], use_preset: str | None = None) -> "OpenAICompatClient":
@@ -103,7 +108,21 @@ class OpenAICompatClient:
             rps=float(conc.get("requests_per_second", 25.0)),
             max_retries=int(conc.get("max_retries", 3)),
             retry_backoff_sec=float(conc.get("retry_backoff_sec", 1.5)),
+            verify_ssl=bool(prov.get("verify_ssl", True)),
+            bypass_proxy=bool(prov.get("bypass_proxy", False)),
         )
+
+    def _open(self, req: urllib.request.Request):
+        ctx = None if self.verify_ssl else ssl._create_unverified_context()
+        if self.bypass_proxy:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            return opener.open(req, timeout=self.timeout_sec)
+        if ctx is not None:
+            return urllib.request.urlopen(req, timeout=self.timeout_sec, context=ctx)
+        return urllib.request.urlopen(req, timeout=self.timeout_sec)
 
     def chat(self, system_prompt: str, user_prompt: str) -> LLMResponse:
         url = f"{self.base_url}/chat/completions"
@@ -131,7 +150,7 @@ class OpenAICompatClient:
             t0 = time.perf_counter()
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                with self._open(req) as resp:
                     raw = resp.read().decode("utf-8")
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 data = json.loads(raw)
