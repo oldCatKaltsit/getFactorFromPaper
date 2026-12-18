@@ -95,6 +95,29 @@ class TestCrossrefResilience(unittest.TestCase):
         self.assertLessEqual(peak[0], crossref._CR_MAX_INFLIGHT)
         self.assertGreaterEqual(peak[0], 1)
 
+    def test_scheduler_write_thread_safe_under_20_scouts(self) -> None:
+        from src.scheduler import write
+
+        target = self.tmp / "status.json"
+        errors: list[Exception] = []
+
+        def writer(idx: int) -> None:
+            try:
+                for step in range(5):
+                    write(target, {"scout": idx, "step": step})
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+        self.assertIn("scout", parsed)
+        self.assertEqual(list(self.tmp.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

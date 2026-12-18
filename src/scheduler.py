@@ -21,20 +21,32 @@ from .ingest import ingest_arxiv, ingest_catalog_seeds, ingest_inbox
 from .llm_client import MockLLMClient, OpenAICompatClient
 
 
+_WRITE_LOCK = threading.Lock()
+
+
 def write(path, data):
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(data if isinstance(data, str) else json.dumps(
-        data, ensure_ascii=False, indent=2), encoding='utf8')
-    for attempt in range(3):
+    path = Path(path)
+    text = data if isinstance(data, str) else json.dumps(
+        data, ensure_ascii=False, indent=2)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with _WRITE_LOCK:
         try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == 2:
-                if path.name in ('status.json', 'dashboard.html'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(text, encoding='utf8')
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
                     return
-                raise
-            time.sleep(0.02)
+                except PermissionError:
+                    if attempt == 4:
+                        if path.name in ('status.json', 'dashboard.html'):
+                            return
+                        raise
+                    time.sleep(0.03)
+        finally:
+            with suppress(OSError):
+                if tmp.exists():
+                    tmp.unlink()
 
 
 @contextmanager
