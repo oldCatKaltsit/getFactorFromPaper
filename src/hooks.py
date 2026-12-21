@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from . import REGISTRY_DIR
+from .source_policy import compute_factor_grade
 from .db import StateStore, sha256_text
+from .dedup import DedupDecision, FactorDeduplicator
 from .dsl_checker import DSLChecker, DSLValidationResult
 from .parser import ParsedDocument, compact, is_automatic_pair
 
@@ -254,6 +256,11 @@ def normalize_to_company_meta(
             "evidence_verified": ev.verified,
         },
     }
+    region = article.get("region", "overseas")
+    category = article.get("source_type", "academic_paper")
+    ir.update(article_region=region, article_source_type=category)
+    ir.update(compute_factor_grade(dict(candidate, frequency=frequency), evidence_verified=ev.verified,
+                                   article_region=region, article_source_type=category, dsl_ok=dsl.ok))
     return meta, ir, ""
 
 
@@ -277,7 +284,10 @@ def hook_export_outputs(store: StateStore, output_dir: Path) -> dict[str, Path]:
     ir_path = output_dir / "factors_ir.jsonl"
     with ir_path.open("w", encoding="utf-8") as f:
         for row in factors:
-            f.write(row["ir_json"] + "\n")
+            ir = json.loads(row["ir_json"])
+            for key in ("status_color", "color_reason", "team_impact_score", "article_region", "article_source_type"):
+                ir[key] = row[key]
+            f.write(json.dumps(ir, ensure_ascii=False) + "\n")
 
     # 3. Blocked records JSONL ("every input has an outcome, not just successes")
     blocked_path = output_dir / "blocked_records.jsonl"
@@ -389,3 +399,22 @@ def hook_record_telemetry(
 
 def canonical_factor_hash(canonical_expr: str, frequency: str) -> str:
     return sha256_text(f"{canonical_expr}||{frequency}")
+
+
+def hook_check_duplicate(
+    deduplicator: FactorDeduplicator | None,
+    *,
+    formula_expr: str,
+    frequency: str = "",
+    candidate_meta: dict[str, Any] | None = None,
+    precomputed_fingerprint: list[float] | None = None,
+) -> DedupDecision:
+    """Deterministic L0/L1 (+ pluggable L2/L3) factor deduplication Hook."""
+    if deduplicator is None:
+        return DedupDecision(accepted=True, stage="DISABLED", reason="DEDUP_NOT_CONFIGURED")
+    return deduplicator.check_duplicate(
+        formula_expr,
+        frequency=frequency,
+        candidate_meta=candidate_meta,
+        precomputed_fingerprint=precomputed_fingerprint,
+    )

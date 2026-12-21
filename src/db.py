@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from .source_policy import SOURCE_TYPE_WEIGHTS, article_fields, compute_factor_grade, compute_region_quota
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -148,6 +150,7 @@ class StateStore:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.academic_weight = 1.0
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -156,6 +159,9 @@ class StateStore:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._migrate_policy(self._conn)
             columns = {row[1] for row in self._conn.execute("PRAGMA table_info(telemetry)")}
             if "usage_source" not in columns:
                 self._conn.execute("ALTER TABLE telemetry ADD COLUMN usage_source TEXT NOT NULL DEFAULT 'legacy'")
@@ -164,6 +170,51 @@ class StateStore:
                 self._conn.execute("ALTER TABLE telemetry ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.commit()
+
+    @staticmethod
+    def _migrate_policy(conn):
+        additions = {
+            "articles": {"region": "TEXT NOT NULL DEFAULT 'overseas'",
+                         "source_type": "TEXT NOT NULL DEFAULT 'academic_paper'",
+                         "priority_weight": "REAL NOT NULL DEFAULT 1.0"},
+            "factors": {"status_color": "TEXT NOT NULL DEFAULT 'yellow'",
+                        "color_reason": "TEXT NOT NULL DEFAULT ''",
+                        "team_impact_score": "REAL NOT NULL DEFAULT 5.0",
+                        "color_manual": "INTEGER NOT NULL DEFAULT 0",
+                        "ast_hash": "TEXT NOT NULL DEFAULT ''",
+                        "fingerprint_blob": "BLOB DEFAULT NULL",
+                        "dedup_meta_json": "TEXT NOT NULL DEFAULT '{}'"},
+        }
+        for table, fields in additions.items():
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, definition in fields.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_ast_hash ON factors(ast_hash)")
+        rows = conn.execute("""SELECT article_id, source_kind, title, institution, url, authors
+            FROM articles WHERE region='' OR source_type='' OR
+            (region='overseas' AND source_type='academic_paper' AND priority_weight=1.0)""").fetchall()
+        for row in rows:
+            fields = article_fields(*tuple(row)[1:])
+            conn.execute("""UPDATE articles SET region=:region, source_type=:source_type,
+                priority_weight=:priority_weight WHERE article_id=:article_id""",
+                dict(fields, article_id=row[0]))
+        rows = conn.execute("""SELECT f.factor_id, f.frequency, f.evidence_verified, f.meta_json,
+            a.region, a.source_type FROM factors f LEFT JOIN articles a USING(article_id)
+            WHERE f.color_reason='' AND f.color_manual=0""").fetchall()
+        for row in rows:
+            try:
+                meta = json.loads(row["meta_json"])
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["frequency"] = row["frequency"]
+            grade = compute_factor_grade(meta, evidence_verified=bool(row["evidence_verified"]),
+                                         article_region=row["region"], article_source_type=row["source_type"])
+            conn.execute("""UPDATE factors SET status_color=:status_color, color_reason=:color_reason,
+                team_impact_score=:team_impact_score WHERE factor_id=:factor_id""",
+                dict(grade, factor_id=row["factor_id"]))
 
     def close(self) -> None:
         with self._lock:
@@ -209,10 +260,21 @@ class StateStore:
         sha256: str = "",
         page_count: int = 0,
         status: str = "PENDING",
+        region: str = "",
+        source_type: str = "",
+        priority_weight: float | None = None,
     ) -> bool:
         """Insert article if new (or sha256 unseen). Returns True if newly added."""
         now = utc_now()
         with self.transaction() as conn:
+            if not region or not source_type or priority_weight is None:
+                fields = article_fields(source_kind, title, institution, url, authors)
+                region = region or fields["region"]
+                source_type = source_type or fields["source_type"]
+                if priority_weight is None:
+                    priority_weight = fields["priority_weight"]
+            if source_type in ("academic_paper", "conference"):
+                priority_weight = max(0.1, round(priority_weight * self.academic_weight, 4))
             if sha256:
                 dup = conn.execute(
                     "SELECT article_id FROM articles WHERE sha256 = ? AND status = 'DONE'",
@@ -240,11 +302,11 @@ class StateStore:
                 """INSERT INTO articles(
                     article_id, work_id, source_kind, title, authors, institution,
                     published, url, local_path, sha256, page_count, status,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    created_at, updated_at, region, source_type, priority_weight
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     article_id, work_id, source_kind, title, authors, institution,
-                    published, url, local_path, sha256, page_count, status, now, now,
+                    published, url, local_path, sha256, page_count, status, now, now, region, source_type, priority_weight,
                 ),
             )
             return True
@@ -278,15 +340,105 @@ class StateStore:
                 ),
             )
 
-    def fetch_pending_articles(self, limit: int = 100, include_failed: bool = False, retry_limit: int = 3) -> list[dict[str, Any]]:
+    def fetch_pending_articles(self, limit: int = 100, include_failed: bool = False, retry_limit: int = 3,
+                               domestic_ratio: float | None = None) -> list[dict[str, Any]]:
         statuses = ("PENDING", "READY", "FAILED") if include_failed else ("PENDING", "READY")
         placeholders = ",".join("?" for _ in statuses)
         with self.transaction() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM articles WHERE status IN ({placeholders}) AND (status != 'FAILED' OR retry_count <= ?) ORDER BY updated_at, article_id LIMIT ?",
-                (*statuses, retry_limit, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+            query = f"""SELECT * FROM articles WHERE status IN ({placeholders})
+                AND (status != 'FAILED' OR retry_count <= ?)"""
+            order = " ORDER BY priority_weight DESC, updated_at ASC, article_id ASC LIMIT ?"
+            args = (*statuses, retry_limit)
+            if domestic_ratio is None:
+                return [dict(row) for row in conn.execute(query + order, (*args, limit))]
+            cn, overseas = compute_region_quota(limit, domestic_ratio)
+            pools = []
+            for region in ("cn", "overseas"):
+                rows = conn.execute(query + " AND region=?" + order, (*args, region, limit))
+                pools.append([dict(row) for row in rows])
+            local, foreign = pools
+            take = max(cn, limit - len(foreign))
+            selected = local[:take] + foreign[:max(overseas, limit - len(local))]
+            return sorted(selected, key=lambda r: (-r["priority_weight"], r["updated_at"], r["article_id"]))
+
+    def insert_factor_ex(
+        self,
+        *,
+        factor_id: str,
+        canonical_hash: str,
+        article_id: str,
+        work_id: str,
+        meta: dict[str, Any],
+        ir: dict[str, Any],
+        evidence_verified: bool,
+        status_color: str = "",
+        color_reason: str = "",
+        team_impact_score: float | None = None,
+        ast_hash: str = "",
+        fingerprint_blob: bytes | None = None,
+        dedup_meta: dict[str, Any] | None = None,
+        enforce_unique_ast_hash: bool = False,
+    ) -> tuple[bool, str, str]:
+        """Insert verified factor and return ``(inserted, actual_factor_id, conflict_factor_id)``."""
+        now = utc_now()
+        with self.transaction() as conn:
+            dup = conn.execute(
+                "SELECT factor_id FROM factors WHERE canonical_hash = ?",
+                (canonical_hash,),
+            ).fetchone()
+            if dup:
+                return False, "", str(dup["factor_id"])
+            if enforce_unique_ast_hash and ast_hash:
+                ast_dup = conn.execute(
+                    "SELECT factor_id FROM factors WHERE ast_hash = ?",
+                    (ast_hash,),
+                ).fetchone()
+                if ast_dup:
+                    return False, "", str(ast_dup["factor_id"])
+            # Ensure unique factor_id if slug collides across articles
+            fid = factor_id
+            suffix = 2
+            while conn.execute("SELECT 1 FROM factors WHERE factor_id = ?", (fid,)).fetchone():
+                fid = f"{factor_id}_v{suffix}"
+                suffix += 1
+            meta = dict(meta, factor_id=fid)
+            ir = dict(ir, factor_id=fid)
+            source = conn.execute("SELECT region, source_type FROM articles WHERE article_id=?",
+                                  (article_id,)).fetchone()
+            region, category = source or ("overseas", "academic_paper")
+            data = {**meta, **ir}
+            if team_impact_score is not None:
+                data["team_impact_score"] = team_impact_score
+            grade = compute_factor_grade(data, evidence_verified=evidence_verified,
+                                         article_region=region, article_source_type=category)
+            if status_color in ("green", "yellow", "red"):
+                grade["status_color"] = status_color
+            if color_reason:
+                grade["color_reason"] = color_reason
+            ir.update(grade, article_region=region, article_source_type=category)
+            dedup_json = json.dumps(dedup_meta or {}, ensure_ascii=False)
+            conn.execute(
+                """INSERT INTO factors(
+                    factor_id, canonical_hash, article_id, work_id,
+                    name_cn, name_en, category, subcategory, frequency,
+                    formula_expr, trust_tier, evidence_verified,
+                    meta_json, ir_json, created_at, status_color, color_reason, team_impact_score,
+                    ast_hash, fingerprint_blob, dedup_meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    fid, canonical_hash, article_id, work_id,
+                    meta["name_cn"], meta["name_en"], meta["category"],
+                    meta["subcategory"], meta["frequency"], meta["formula_expr"],
+                    meta["trust_tier"], 1 if evidence_verified else 0,
+                    json.dumps(meta, ensure_ascii=False),
+                    json.dumps(ir, ensure_ascii=False), now,
+                    grade["status_color"], grade["color_reason"], grade["team_impact_score"],
+                    ast_hash or "",
+                    sqlite3.Binary(fingerprint_blob) if fingerprint_blob is not None else None,
+                    dedup_json,
+                ),
+            )
+            return True, fid, ""
 
     def insert_factor(
         self,
@@ -298,42 +450,78 @@ class StateStore:
         meta: dict[str, Any],
         ir: dict[str, Any],
         evidence_verified: bool,
+        status_color: str = "",
+        color_reason: str = "",
+        team_impact_score: float | None = None,
+        ast_hash: str = "",
+        fingerprint_blob: bytes | None = None,
+        dedup_meta: dict[str, Any] | None = None,
+        enforce_unique_ast_hash: bool = False,
     ) -> bool:
-        """Insert verified factor; returns False if canonical formula already exists."""
-        now = utc_now()
+        """Insert verified factor; returns False if canonical formula (or ast_hash) already exists."""
+        inserted, _, _ = self.insert_factor_ex(
+            factor_id=factor_id,
+            canonical_hash=canonical_hash,
+            article_id=article_id,
+            work_id=work_id,
+            meta=meta,
+            ir=ir,
+            evidence_verified=evidence_verified,
+            status_color=status_color,
+            color_reason=color_reason,
+            team_impact_score=team_impact_score,
+            ast_hash=ast_hash,
+            fingerprint_blob=fingerprint_blob,
+            dedup_meta=dedup_meta,
+            enforce_unique_ast_hash=enforce_unique_ast_hash,
+        )
+        return inserted
+
+    def list_factor_dedup_records(self) -> list[dict[str, Any]]:
+        """Lightweight query used to warm up L0/L1 deduplication indexes on startup."""
         with self.transaction() as conn:
-            dup = conn.execute(
-                "SELECT factor_id FROM factors WHERE canonical_hash = ?",
-                (canonical_hash,),
-            ).fetchone()
-            if dup:
-                return False
-            # Ensure unique factor_id if slug collides across articles
-            fid = factor_id
-            suffix = 2
-            while conn.execute("SELECT 1 FROM factors WHERE factor_id = ?", (fid,)).fetchone():
-                fid = f"{factor_id}_v{suffix}"
-                suffix += 1
-            meta = dict(meta, factor_id=fid)
-            ir = dict(ir, factor_id=fid)
-            conn.execute(
-                """INSERT INTO factors(
-                    factor_id, canonical_hash, article_id, work_id,
-                    name_cn, name_en, category, subcategory, frequency,
-                    formula_expr, trust_tier, evidence_verified,
-                    meta_json, ir_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    fid, canonical_hash, article_id, work_id,
-                    meta["name_cn"], meta["name_en"], meta["category"],
-                    meta["subcategory"], meta["frequency"], meta["formula_expr"],
-                    meta["trust_tier"], 1 if evidence_verified else 0,
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(ir, ensure_ascii=False),
-                    now,
-                ),
-            )
-            return True
+            rows = conn.execute(
+                """SELECT factor_id, formula_expr, frequency, ast_hash,
+                          fingerprint_blob, dedup_meta_json
+                   FROM factors ORDER BY created_at ASC"""
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_factor_color(self, factor_id: str, status_color: str, color_reason: str = "",
+                            manual: bool = True) -> bool:
+        if status_color not in ("green", "yellow", "red"):
+            return False
+        with self.transaction() as conn:
+            return conn.execute("""UPDATE factors SET status_color=?, color_reason=?, color_manual=?
+                WHERE factor_id=?""", (status_color, color_reason, int(manual), factor_id)).rowcount > 0
+
+    def factor_color_counts(self) -> dict[str, int]:
+        counts = dict(green=0, yellow=0, red=0)
+        with self.transaction() as conn:
+            counts.update(conn.execute("SELECT status_color, COUNT(*) FROM factors GROUP BY status_color"))
+        return counts
+
+    def region_stats(self) -> dict[str, Any]:
+        stats = {key: dict(cn=0, overseas=0) for key in ("all", "done", "pending")}
+        types = dict.fromkeys(SOURCE_TYPE_WEIGHTS, 0)
+        kinds = {}
+        with self.transaction() as conn:
+            for region, status, category, kind, count in conn.execute("""
+                    SELECT region,status,source_type,source_kind,COUNT(*) FROM articles
+                    GROUP BY region,status,source_type,source_kind"""):
+                stats["all"][region] += count
+                if status == "DONE":
+                    stats["done"][region] += count
+                elif status in ("PENDING", "READY"):
+                    stats["pending"][region] += count
+                types[category] = types.get(category, 0) + count
+                kinds[kind] = kinds.get(kind, 0) + count
+        for group in stats.values():
+            total = group["cn"] + group["overseas"]
+            group["total"] = total
+            for region in ("cn", "overseas"):
+                group[region + "_pct"] = round(100 * group[region] / total, 1) if total else 0.0
+        return dict(stats, by_source_type=types, by_source_kind=kinds)
 
     def record_blocked(
         self,
@@ -467,7 +655,8 @@ class StateStore:
 
     def list_all_factors(self) -> list[dict[str, Any]]:
         with self.transaction() as conn:
-            rows = conn.execute("SELECT * FROM factors ORDER BY created_at ASC").fetchall()
+            rows = conn.execute("""SELECT f.*, a.region AS article_region, a.source_type AS article_source_type
+                FROM factors f LEFT JOIN articles a USING(article_id) ORDER BY f.created_at ASC""").fetchall()
             return [dict(r) for r in rows]
 
     def list_all_blocked(self) -> list[dict[str, Any]]:

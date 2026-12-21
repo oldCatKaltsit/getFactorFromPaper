@@ -141,6 +141,7 @@ class TestWebConsole(unittest.TestCase):
         self.assertIn("agentsPanel", body)
         self.assertIn("scoutModal", body)
         self.assertIn("factorLibModal", body)
+        self.assertIn("regionRatioCard", body)
 
     def test_config_get_and_post_preserve_secret(self) -> None:
         code, raw = self._req("/api/config")
@@ -400,6 +401,100 @@ class TestWebConsole(unittest.TestCase):
         # Out-of-bounds scout_workers rejected
         c_bad, _ = self._req("/api/config", {"scheduler": {"scout_workers": 25}})
         self.assertEqual(c_bad, 400)
+
+    def test_region_ratio_factor_colors_and_corrupt_status_resilience(self) -> None:
+        # Insert a domestic article & factor so both cn and overseas are present
+        with StateStore(self.db_path) as store:
+            store.upsert_article(
+                article_id="art_cn_1",
+                work_id="simuwang:1",
+                source_kind="cn_simuwang",
+                title="私募排排网：A股中低频多因子选股研究",
+                institution="私募排排网",
+                url="https://www.simuwang.com/news/2026-12-20/1001.html",
+                status="DONE",
+            )
+            store.insert_factor(
+                factor_id="cn_mom_lowfreq",
+                canonical_hash="hash_cn_1",
+                article_id="art_cn_1",
+                work_id="simuwang:1",
+                meta={
+                    "factor_id": "cn_mom_lowfreq",
+                    "name_cn": "中低频行业动量",
+                    "name_en": "CN LowFreq Mom",
+                    "category": "技术因子",
+                    "subcategory": "动量",
+                    "frequency": "月频",
+                    "formula_expr": "delay(close, 21) / delay(close, 126) - 1",
+                    "trust_tier": "C",
+                },
+                ir={"definition_page": 1},
+                evidence_verified=True,
+                status_color="green",
+                color_reason="国内私募来源且已核验",
+                team_impact_score=9.0,
+            )
+
+        # Corrupt status.json and schedule.json must not crash /api/status
+        (self.db_path.parent / "status.json").write_text("{broken json", encoding="utf-8")
+        (self.db_path.parent / "schedule.json").write_text("{broken json", encoding="utf-8")
+        code_s, raw_s = self._req("/api/status")
+        self.assertEqual(code_s, 200)
+        st = json.loads(raw_s)
+        self.assertAlmostEqual(st["target_domestic_ratio"], 0.9)
+        self.assertEqual(st["region_stats"]["all"]["cn"], 1)
+        self.assertEqual(st["region_stats"]["all"]["overseas"], 2)
+        self.assertEqual(st["factor_colors"]["green"], 1)
+
+        # Config update for domestic_ratio, cn_sources_enabled, academic_weight
+        c_cfg, r_cfg = self._req(
+            "/api/config",
+            {"scheduler": {"domestic_ratio": 0.85, "cn_sources_enabled": False, "academic_weight": 0.4}},
+        )
+        self.assertEqual(c_cfg, 200)
+        cfg = json.loads(r_cfg)["scheduler"]
+        self.assertAlmostEqual(cfg["domestic_ratio"], 0.85)
+        self.assertFalse(cfg["cn_sources_enabled"])
+        self.assertAlmostEqual(cfg["academic_weight"], 0.4)
+
+        # Invalid domestic_ratio / academic_weight rejected
+        self.assertEqual(self._req("/api/config", {"scheduler": {"domestic_ratio": 1.5}})[0], 400)
+        self.assertEqual(self._req("/api/config", {"scheduler": {"academic_weight": 5.0}})[0], 400)
+
+        # Reset cooldown clears next_cn as well
+        c_rc, r_rc = self._req("/api/control/reset-cooldown", {})
+        self.assertEqual(c_rc, 200)
+        self.assertEqual(json.loads(r_rc)["schedule"]["next_cn"], 0)
+
+        # Filter /api/factors by color and region
+        c_g, r_g = self._req("/api/factors?color=green&region=cn")
+        self.assertEqual(c_g, 200)
+        lib_g = json.loads(r_g)
+        self.assertEqual(lib_g["total"], 1)
+        self.assertEqual(lib_g["items"][0]["factor_id"], "cn_mom_lowfreq")
+        self.assertEqual(lib_g["items"][0]["status_color"], "green")
+        self.assertEqual(lib_g["region_counts"]["cn"], 1)
+
+        # Manual override via POST /api/factors/color (200 / 400 / 404)
+        c_ok, r_ok = self._req(
+            "/api/factors/color",
+            {"factor_id": "demo_vol_20", "status_color": "red", "color_reason": "人工复核：不适配中低频"},
+        )
+        self.assertEqual(c_ok, 200)
+        ok_obj = json.loads(r_ok)
+        self.assertTrue(ok_obj["ok"])
+        self.assertEqual(ok_obj["status_color"], "red")
+        self.assertEqual(ok_obj["color_counts"]["red"], 1)
+
+        self.assertEqual(
+            self._req("/api/factors/color", {"factor_id": "demo_vol_20", "status_color": "purple"})[0],
+            400,
+        )
+        self.assertEqual(
+            self._req("/api/factors/color", {"factor_id": "nonexistent_factor", "status_color": "green"})[0],
+            404,
+        )
 
 
 if __name__ == "__main__":

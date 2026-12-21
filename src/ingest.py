@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from .cn_sources import CN_INBOX_CHANNELS
+from .source_policy import article_fields
 from .db import StateStore, sha256_bytes, sha256_text
 
 USER_AGENT = "agentParaSearch/1.0 (https://github.com/oldCatKaltsit/getFactorFromPaper; mailto:quant-research@agentmatrix.local)"
@@ -162,6 +164,7 @@ def ingest_arxiv(
             article_id=article_id,
             work_id=f"arXiv:{arxiv_id}",
             source_kind="arxiv",
+            **article_fields("arxiv", title, "arXiv q-fin", abs_url, authors),
             title=title,
             authors=authors,
             institution="arXiv q-fin",
@@ -258,6 +261,7 @@ def ingest_catalog_seeds(
             article_id=article_id,
             work_id=work_id,
             source_kind="catalog",
+            **article_fields("catalog", title, institution, url, authors),
             title=title,
             authors=authors,
             institution=institution,
@@ -285,7 +289,7 @@ def ingest_inbox(store: StateStore, inbox_dir: Path) -> dict[str, int]:
         parts = path.relative_to(inbox_dir).parts
         source = parts[0].lower() if len(parts) > 1 else ""
         channels = {"fxbaogao","hibor","eastmoney","yanbaocool","robo","wind",
-                    "ths","bloomberg","cninfo","scholar","other"}
+                    "ths","bloomberg","cninfo","scholar","other", *CN_INBOX_CHANNELS}
         channel = "inbox_" + source if source in channels else "inbox"
         raw = path.read_bytes()
         sha = sha256_bytes(raw)
@@ -294,6 +298,7 @@ def ingest_inbox(store: StateStore, inbox_dir: Path) -> dict[str, int]:
             article_id=article_id,
             work_id=f"local:{path.name}",
             source_kind=channel,
+            **article_fields(channel, path.stem, "local_inbox"),
             title=path.stem,
             institution="local_inbox",
             local_path=str(path.resolve()),

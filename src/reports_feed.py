@@ -4,6 +4,7 @@ import io
 import re
 import time
 import urllib.request
+from .source_policy import article_fields
 from .db import sha256_bytes
 
 INDEX = "https://raw.githubusercontent.com/manymore13/report/main/eastmoney/week.md"
@@ -32,8 +33,9 @@ def refresh(store, folder, cfg):
     if not rows and "研报名称" not in text:
         raise ValueError("Unrecognized report index")
     matches = [row for row in rows if any(k in row[0] for k in cfg["report_keywords"])]
+    matches.sort(key=lambda row: not re.search(r"金融工程|私募|选股|中低频|多因子", row[0]))
     leads = [row for row in rows if row not in matches and
-             re.search(r"高股息|估值|景气度|高频|轮动|量化|因子|超额收益|动量|均值回归|拥挤度", row[0])]
+             re.search(r"高股息|估值|景气度|高频|轮动|量化|因子|超额收益|动量|均值回归|拥挤度|行业配置|基本面|中低频|周频|月频|量价|私募|指数增强|选股", row[0])]
     table = io.StringIO()
     writer = csv.writer(table)
     writer.writerow(["筛选","标题","行业","机构","PDF"])
@@ -64,6 +66,7 @@ def refresh(store, folder, cfg):
             path.write_bytes(pdf)
             added += store.upsert_article(
                 aid, code, "eastmoney_report", title, institution=org.strip(), url=url,
+                **article_fields("eastmoney_report", title, org.strip(), url),
                 local_path=str(path), sha256=sha256_bytes(pdf), status="READY")
         except (OSError, ValueError) as exc:
             errors += 1

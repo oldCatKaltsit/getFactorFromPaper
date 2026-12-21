@@ -16,6 +16,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -241,6 +242,32 @@ def _mask_secret(val: str) -> str:
     return f"{s[:3]}****{s[-4:]}"
 
 
+def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
+    """Coerce to float within [lo, hi]; fall back to default on garbage/NaN."""
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return float(default)
+    if v != v:  # NaN
+        return float(default)
+    return max(lo, min(hi, v))
+
+
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on", "y"):
+        return True
+    if s in ("0", "false", "no", "off", "n", ""):
+        return False
+    return default
+
+
 def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
     """Return UI-editable budget/scheduler/console settings without exposing raw API secrets."""
     base = json.loads(example_path.read_text(encoding="utf-8"))
@@ -277,6 +304,10 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
             "continuous_search": bool(scheduler.get("continuous_search", False)),
             "scout_workers": max(1, min(20, int(scheduler.get("scout_workers", 5)))),
             "retries": int(scheduler.get("retries", 3)),
+            # 2026-12-21 meeting feedback: domestic:overseas article mix (default 9:1)
+            "domestic_ratio": round(_clamp_float(scheduler.get("domestic_ratio", 0.9), 0.0, 1.0, 0.9), 4),
+            "cn_sources_enabled": _as_bool(scheduler.get("cn_sources_enabled", True), True),
+            "academic_weight": round(_clamp_float(scheduler.get("academic_weight", 0.6), 0.1, 2.0, 0.6), 3),
         },
         "console_defaults": {
             "engine": str(console.get("engine", "DSH")).upper(),
@@ -315,6 +346,8 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
             v = int(float(val)) if as_int else float(val)
         except Exception as exc:
             raise ValueError(f"字段 {name} 必须为数字") from exc
+        if v != v:  # reject NaN, which silently passes range comparisons
+            raise ValueError(f"字段 {name} 必须为数字")
         if v < lo or v > hi:
             raise ValueError(f"字段 {name} 超出允许范围 [{lo}, {hi}]")
         return v
@@ -353,6 +386,12 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         sched["scout_workers"] = _num(s_in["scout_workers"], 1, 20, "scout_workers", as_int=True)
     if "retries" in s_in:
         sched["retries"] = _num(s_in["retries"], 0, 10, "retries", as_int=True)
+    if "domestic_ratio" in s_in:
+        sched["domestic_ratio"] = round(float(_num(s_in["domestic_ratio"], 0.0, 1.0, "domestic_ratio")), 4)
+    if "cn_sources_enabled" in s_in:
+        sched["cn_sources_enabled"] = _as_bool(s_in["cn_sources_enabled"], True)
+    if "academic_weight" in s_in:
+        sched["academic_weight"] = round(float(_num(s_in["academic_weight"], 0.1, 2.0, "academic_weight")), 3)
     data["scheduler"] = sched
 
     cdef = data.setdefault("console_defaults", {})
@@ -565,24 +604,331 @@ def collect_agent_activity(
     }
 
 
+# ---------------------------------------------------------------------------
+# Region (cn / overseas) & factor three-colour grading helpers (2026-12-21)
+# All helpers degrade gracefully on legacy DBs lacking the new columns.
+# ---------------------------------------------------------------------------
+VALID_FACTOR_COLORS: tuple[str, ...] = ("green", "yellow", "red")
+VALID_REGIONS: tuple[str, ...] = ("cn", "overseas")
+SOURCE_TYPE_KEYS: tuple[str, ...] = (
+    "private_fund", "industry_quant", "broker_research", "academic_paper", "conference",
+)
+_FALLBACK_SOURCE_WEIGHTS: dict[str, float] = {
+    "private_fund": 4.0,
+    "industry_quant": 3.5,
+    "broker_research": 3.2,
+    "academic_paper": 0.6,
+    "conference": 0.3,
+}
+_CN_SOURCE_KINDS = frozenset((
+    "eastmoney_report", "cn_simuwang", "cn_howbuy", "cn_huanian", "cn_industry",
+    "inbox_eastmoney", "inbox_fxbaogao", "inbox_hibor", "inbox_yanbaocool", "inbox_robo",
+    "inbox_wind", "inbox_ths", "inbox_cninfo", "inbox_simuwang", "inbox_howbuy",
+    "inbox_huanian", "inbox_industry_quant",
+))
+_OVERSEAS_SOURCE_KINDS = frozenset(("arxiv", "crossref_abstract", "inbox_scholar", "inbox_bloomberg"))
+_CN_HINT_KEYWORDS: tuple[str, ...] = (
+    "私募排排网", "simuwang", "好买", "howbuy", "华年", "huanian", "证券", "基金", "私募", "金工", "dfcfw",
+)
+_CN_HINT_RE = re.compile("|".join(re.escape(k) for k in _CN_HINT_KEYWORDS), re.IGNORECASE)
+_CONFERENCE_RE = re.compile(r"workshop|symposium|conference|proceedings|研讨会|论坛|年会|峰会", re.IGNORECASE)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_DONE_STATUSES = ("DONE",)
+_PENDING_STATUSES = ("PENDING", "READY")
+
+try:  # Prefer the shared deterministic policy (Worker-1 module) whenever it is available.
+    from .source_policy import classify_article_source as _policy_classify
+except Exception:  # pragma: no cover - older checkouts without src/source_policy.py
+    _policy_classify = None
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _opt_col(cols: set[str], name: str, default_sql: str, alias: str) -> str:
+    """SQL fragment selecting alias.name when the column exists, else a literal default."""
+    return f"COALESCE({alias}.{name}, {default_sql})" if name in cols else default_sql
+
+
+def _color_sql_expr(fac_cols: set[str], alias: str = "f") -> str:
+    if "status_color" in fac_cols:
+        return (
+            f"(CASE WHEN LOWER(COALESCE({alias}.status_color, '')) IN ('green', 'yellow', 'red') "
+            f"THEN LOWER({alias}.status_color) ELSE 'yellow' END)"
+        )
+    return f"(CASE WHEN COALESCE({alias}.evidence_verified, 0) = 1 THEN 'green' ELSE 'yellow' END)"
+
+
+def _region_sql_expr(art_cols: set[str], alias: str = "a") -> str:
+    if "region" in art_cols:
+        return f"(CASE WHEN {alias}.region = 'cn' THEN 'cn' ELSE 'overseas' END)"
+    kinds = ",".join(f"'{k}'" for k in sorted(_CN_SOURCE_KINDS))
+    conds = [f"COALESCE({alias}.source_kind, '') IN ({kinds})"]
+    for col in ("institution", "url"):
+        if col in art_cols:
+            conds.extend(f"COALESCE({alias}.{col}, '') LIKE '%{kw}%'" for kw in _CN_HINT_KEYWORDS)
+    return f"(CASE WHEN {' OR '.join(conds)} THEN 'cn' ELSE 'overseas' END)"
+
+
+def _infer_article_source(
+    source_kind: str = "", title: str = "", institution: str = "", url: str = "", authors: str = "",
+) -> dict[str, Any]:
+    """Region / source_type / priority_weight for rows lacking the persisted columns."""
+    if _policy_classify is not None:
+        try:
+            res = _policy_classify(source_kind or "", title or "", institution or "", url or "", authors or "")
+            if isinstance(res, dict) and res.get("region") in VALID_REGIONS:
+                return {
+                    "region": str(res["region"]),
+                    "source_type": str(res.get("source_type") or "academic_paper"),
+                    "priority_weight": float(res.get("priority_weight") or 1.0),
+                }
+        except Exception:
+            pass
+    sk = str(source_kind or "").strip().lower()
+    hint = f"{institution or ''} {url or ''}"
+    is_cn = sk in _CN_SOURCE_KINDS or bool(_CN_HINT_RE.search(hint))
+    if not is_cn and sk not in _OVERSEAS_SOURCE_KINDS and len(_CJK_RE.findall(str(title or ""))) >= 4:
+        is_cn = True
+    probe = f"{sk} {hint}".lower()
+    if _CONFERENCE_RE.search(f"{title or ''} {institution or ''}"):
+        source_type = "conference"
+    elif not is_cn:
+        source_type = "academic_paper"
+    elif any(k in probe for k in ("simuwang", "huanian", "私募", "华年")):
+        source_type = "private_fund"
+    elif any(k in probe for k in ("howbuy", "好买", "industry")):
+        source_type = "industry_quant"
+    else:
+        source_type = "broker_research"
+    weight = _FALLBACK_SOURCE_WEIGHTS.get(source_type, 1.0)
+    if source_type == "conference" and is_cn:
+        weight = 0.9
+    return {"region": "cn" if is_cn else "overseas", "source_type": source_type, "priority_weight": weight}
+
+
+def _fill_source_fields(
+    d: dict[str, Any],
+    *,
+    region_key: str = "region",
+    type_key: str = "source_type",
+    weight_key: str = "priority_weight",
+    kind_key: str = "source_kind",
+    title_key: str = "title",
+    inst_key: str = "institution",
+    url_key: str = "url",
+) -> dict[str, Any]:
+    """Backfill region/source_type/priority_weight in-place for legacy rows (no-op on migrated DBs)."""
+    if d.get(type_key) and d.get(weight_key) is not None and d.get(region_key) in VALID_REGIONS:
+        return d
+    info = _infer_article_source(
+        str(d.get(kind_key) or ""), str(d.get(title_key) or ""),
+        str(d.get(inst_key) or ""), str(d.get(url_key) or ""),
+    )
+    if d.get(region_key) not in VALID_REGIONS:
+        d[region_key] = info["region"]
+    if not d.get(type_key):
+        d[type_key] = info["source_type"]
+    if d.get(weight_key) is None:
+        d[weight_key] = info["priority_weight"]
+    return d
+
+
+def _pct_block(cn: int, overseas: int) -> dict[str, Any]:
+    cn, overseas = max(0, int(cn)), max(0, int(overseas))
+    total = cn + overseas
+    return {
+        "cn": cn,
+        "overseas": overseas,
+        "total": total,
+        "cn_pct": round(cn * 100.0 / total, 1) if total else 0.0,
+        "overseas_pct": round(overseas * 100.0 / total, 1) if total else 0.0,
+    }
+
+
+def _empty_region_stats() -> dict[str, Any]:
+    return {
+        "all": _pct_block(0, 0),
+        "done": _pct_block(0, 0),
+        "pending": _pct_block(0, 0),
+        "by_source_type": dict.fromkeys(SOURCE_TYPE_KEYS, 0),
+        "by_source_kind": {},
+    }
+
+
+def _normalize_region_stats(raw: Any) -> dict[str, Any]:
+    out = _empty_region_stats()
+    if not isinstance(raw, dict):
+        return out
+    for scope in ("all", "done", "pending"):
+        blk = raw.get(scope)
+        if isinstance(blk, dict):
+            try:
+                out[scope] = _pct_block(int(blk.get("cn") or 0), int(blk.get("overseas") or 0))
+            except (TypeError, ValueError):
+                pass
+    for key in ("by_source_type", "by_source_kind"):
+        src = raw.get(key)
+        if isinstance(src, dict):
+            for k, v in src.items():
+                try:
+                    out[key][str(k)] = int(v or 0)
+                except (TypeError, ValueError):
+                    continue
+    return out
+
+
+def _region_stats_from_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Fallback aggregation matching StateStore.region_stats() when the store lacks it."""
+    out = _empty_region_stats()
+    cols = _table_columns(conn, "articles")
+    if not cols:
+        return out
+    tallies = {scope: {"cn": 0, "overseas": 0} for scope in ("all", "done", "pending")}
+    by_type: dict[str, int] = out["by_source_type"]
+    by_kind: dict[str, int] = out["by_source_kind"]
+
+    def _add(region: str, source_type: Any, source_kind: Any, status: str, n: int) -> None:
+        reg = region if region in VALID_REGIONS else "overseas"
+        tallies["all"][reg] += n
+        if status in _DONE_STATUSES:
+            tallies["done"][reg] += n
+        elif status in _PENDING_STATUSES:
+            tallies["pending"][reg] += n
+        st = str(source_type or "academic_paper")
+        by_type[st] = by_type.get(st, 0) + n
+        sk = str(source_kind or "unknown")
+        by_kind[sk] = by_kind.get(sk, 0) + n
+
+    try:
+        if {"region", "source_type"} <= cols:
+            rows = conn.execute(
+                """SELECT COALESCE(region, 'overseas'), COALESCE(source_type, 'academic_paper'),
+                          COALESCE(source_kind, ''), COALESCE(status, ''), COUNT(*)
+                   FROM articles GROUP BY 1, 2, 3, 4"""
+            ).fetchall()
+            for r in rows:
+                _add(str(r[0]), r[1], r[2], str(r[3]), int(r[4]))
+        else:
+            inst = "COALESCE(institution, '')" if "institution" in cols else "''"
+            url = "COALESCE(url, '')" if "url" in cols else "''"
+            authors = "COALESCE(authors, '')" if "authors" in cols else "''"
+            rows = conn.execute(
+                f"SELECT COALESCE(source_kind, ''), COALESCE(title, ''), {inst}, {url}, {authors}, "
+                f"COALESCE(status, '') FROM articles"
+            ).fetchall()
+            for r in rows:
+                info = _infer_article_source(str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]))
+                _add(info["region"], info["source_type"], r[0], str(r[5]), 1)
+    except sqlite3.Error:
+        return _empty_region_stats()
+    for scope, t in tallies.items():
+        out[scope] = _pct_block(t["cn"], t["overseas"])
+    return out
+
+
+def _normalize_color_counts(raw: Any) -> dict[str, int]:
+    out = dict.fromkeys(VALID_FACTOR_COLORS, 0)
+    if isinstance(raw, dict):
+        for k in VALID_FACTOR_COLORS:
+            try:
+                out[k] = max(0, int(raw.get(k) or 0))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _factor_color_counts_from_conn(conn: sqlite3.Connection, fac_cols: set[str] | None = None) -> dict[str, int]:
+    out = dict.fromkeys(VALID_FACTOR_COLORS, 0)
+    cols = fac_cols if fac_cols is not None else _table_columns(conn, "factors")
+    if not cols:
+        return out
+    try:
+        for r in conn.execute(f"SELECT {_color_sql_expr(cols)}, COUNT(*) FROM factors f GROUP BY 1").fetchall():
+            key = str(r[0])
+            if key in out:
+                out[key] += int(r[1])
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def update_factor_color_safe(
+    db_path: Path, factor_id: Any, status_color: Any, color_reason: Any = "",
+) -> dict[str, Any]:
+    """Manually re-grade a factor (green/yellow/red). Raises ValueError (400) / LookupError (404)."""
+    fid = str(factor_id or "").strip()
+    color = str(status_color or "").strip().lower()
+    reason = str(color_reason or "").strip()[:500]
+    if not fid:
+        raise ValueError("factor_id 不能为空")
+    if color not in VALID_FACTOR_COLORS:
+        raise ValueError("status_color 仅支持 green / yellow / red")
+    if not db_path.is_file():
+        raise LookupError("因子库尚未创建")
+    with StateStore(db_path) as store:
+        if hasattr(store, "update_factor_color"):
+            updated = bool(store.update_factor_color(fid, color, color_reason=reason, manual=True))
+        else:
+            with store.transaction() as conn:
+                cols = _table_columns(conn, "factors")
+                if "status_color" not in cols:
+                    raise ValueError("当前因子库尚未升级三色字段，请重启后台完成自动迁移后再试")
+                sets = ["status_color = ?"]
+                params: list[Any] = [color]
+                if "color_reason" in cols:
+                    sets.append("color_reason = ?")
+                    params.append(reason)
+                if "color_manual" in cols:
+                    sets.append("color_manual = 1")
+                cur = conn.execute(f"UPDATE factors SET {', '.join(sets)} WHERE factor_id = ?", (*params, fid))
+                updated = cur.rowcount > 0
+        if not updated:
+            raise LookupError(f"未找到因子 {fid}")
+        counts: dict[str, int] | None = None
+        if hasattr(store, "factor_color_counts"):
+            try:
+                counts = _normalize_color_counts(store.factor_color_counts())
+            except Exception:
+                counts = None
+        if counts is None:
+            with store.transaction() as conn:
+                counts = _factor_color_counts_from_conn(conn)
+    return {"ok": True, "factor_id": fid, "status_color": color, "color_reason": reason, "color_counts": counts}
+
+
 def query_factors_library(
     db_path: Path,
     *,
     q: str = "",
     category: str = "",
     verified: str = "",
+    color: str = "",
+    region: str = "",
     page: int = 1,
     page_size: int = 25,
 ) -> dict[str, Any]:
     page = max(1, int(page))
     page_size = max(1, min(100, int(page_size)))
+    color = str(color or "").strip().lower()
+    color = color if color in VALID_FACTOR_COLORS else ""
+    region = str(region or "").strip().lower()
+    region = region if region in VALID_REGIONS else ""
     out: dict[str, Any] = {
         "total": 0,
         "all_total": 0,
         "verified_total": 0,
         "page": page,
         "page_size": page_size,
+        "color": color,
+        "region": region,
         "category_counts": {},
+        "color_counts": dict.fromkeys(VALID_FACTOR_COLORS, 0),
+        "region_counts": dict.fromkeys(VALID_REGIONS, 0),
         "items": [],
     }
     if not db_path.is_file():
@@ -590,6 +936,10 @@ def query_factors_library(
 
     with StateStore(db_path) as store:
         with store.transaction() as conn:
+            fac_cols = _table_columns(conn, "factors")
+            art_cols = _table_columns(conn, "articles")
+            color_expr = _color_sql_expr(fac_cols)
+            region_expr = _region_sql_expr(art_cols)
             totals = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(evidence_verified), 0) FROM factors"
             ).fetchone()
@@ -601,6 +951,14 @@ def query_factors_library(
                     "SELECT category, COUNT(*) FROM factors GROUP BY category"
                 ).fetchall()
             }
+            out["color_counts"] = _factor_color_counts_from_conn(conn, fac_cols)
+            for r in conn.execute(
+                f"SELECT {region_expr}, COUNT(*) FROM factors f "
+                f"LEFT JOIN articles a ON f.article_id = a.article_id GROUP BY 1"
+            ).fetchall():
+                key = str(r[0])
+                if key in out["region_counts"]:
+                    out["region_counts"][key] += int(r[1])
 
             where: list[str] = []
             params: list[Any] = []
@@ -619,6 +977,12 @@ def query_factors_library(
                     "OR f.work_id LIKE ? OR COALESCE(a.title, '') LIKE ?)"
                 )
                 params.extend([like] * 7)
+            if color:
+                where.append(f"{color_expr} = ?")
+                params.append(color)
+            if region:
+                where.append(f"{region_expr} = ?")
+                params.append(region)
 
             where_sql = (" WHERE " + " AND ".join(where)) if where else ""
             total_row = conn.execute(
@@ -636,7 +1000,15 @@ def query_factors_library(
                            COALESCE(a.url, '') AS article_url,
                            COALESCE(a.source_kind, '') AS source_kind,
                            COALESCE(a.authors, '') AS article_authors,
-                           COALESCE(a.published, '') AS article_published
+                           COALESCE(a.published, '') AS article_published,
+                           {color_expr} AS status_color,
+                           {_opt_col(fac_cols, 'color_reason', "''", 'f')} AS color_reason,
+                           {_opt_col(fac_cols, 'team_impact_score', 'NULL', 'f')} AS team_impact_score,
+                           {_opt_col(fac_cols, 'color_manual', '0', 'f')} AS color_manual,
+                           {region_expr} AS article_region,
+                           {_opt_col(art_cols, 'source_type', "''", 'a')} AS article_source_type,
+                           {_opt_col(art_cols, 'priority_weight', 'NULL', 'a')} AS article_priority_weight,
+                           {_opt_col(art_cols, 'institution', "''", 'a')} AS article_institution
                     FROM factors f
                     LEFT JOIN articles a ON f.article_id = a.article_id
                     {where_sql}
@@ -656,6 +1028,18 @@ def query_factors_library(
                     d["ir"] = json.loads(d.pop("ir_json") or "{}")
                 except Exception:
                     d["ir"] = {}
+                d["color_manual"] = int(d.get("color_manual") or 0)
+                try:
+                    d["team_impact_score"] = (
+                        None if d.get("team_impact_score") is None else round(float(d["team_impact_score"]), 2)
+                    )
+                except (TypeError, ValueError):
+                    d["team_impact_score"] = None
+                _fill_source_fields(
+                    d, region_key="article_region", type_key="article_source_type",
+                    weight_key="article_priority_weight", title_key="article_title",
+                    inst_key="article_institution", url_key="article_url",
+                )
                 items.append(d)
             out["items"] = items
     return out
@@ -711,10 +1095,17 @@ def collect_status_snapshot(
     proc_mgr: ProcessManager,
 ) -> dict[str, Any]:
     settings = read_safe_settings(config_path, example_path)
-    status_file = runs_dir / "status.json"
-    file_status = json.loads(status_file.read_text(encoding="utf-8")) if status_file.is_file() else {}
-    sched_file = runs_dir / "schedule.json"
-    sched_cursor = json.loads(sched_file.read_text(encoding="utf-8")) if sched_file.is_file() else {}
+    def read_snapshot(path: Path) -> dict[str, Any]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    file_status = read_snapshot(runs_dir / "status.json")
+    sched_cursor = read_snapshot(runs_dir / "schedule.json")
+    region_stats = _empty_region_stats()
+    factor_colors = _normalize_color_counts({})
     stop_exists = (runs_dir / "STOP").exists()
 
     queue: dict[str, int] = {}
@@ -746,6 +1137,8 @@ def collect_status_snapshot(
 
     if db_path.is_file():
         with StateStore(db_path) as store:
+            region_stats = _normalize_region_stats(store.region_stats())
+            factor_colors = _normalize_color_counts(store.factor_color_counts())
             queue = store.article_status_counts()
             spend = usage(store)
             with store.transaction() as conn:
@@ -826,8 +1219,12 @@ def collect_status_snapshot(
                 recent_factors = [
                     dict(r)
                     for r in conn.execute(
-                        """SELECT factor_id, name_cn, category, frequency, formula_expr, evidence_verified, created_at
-                           FROM factors ORDER BY created_at DESC LIMIT 8"""
+                        """SELECT f.factor_id, f.name_cn, f.category, f.frequency, f.formula_expr,
+                                  f.evidence_verified, f.created_at, f.status_color, f.color_reason,
+                                  f.team_impact_score, a.region, a.source_type,
+                                  a.region AS article_region, a.source_type AS article_source_type
+                           FROM factors f LEFT JOIN articles a ON a.article_id = f.article_id
+                           ORDER BY f.created_at DESC, f.factor_id DESC LIMIT 8"""
                     ).fetchall()
                 ]
 
@@ -835,6 +1232,7 @@ def collect_status_snapshot(
                     dict(r)
                     for r in conn.execute(
                         """SELECT a.article_id, a.work_id, a.source_kind, a.title, a.url,
+                                  a.region, a.source_type, a.priority_weight,
                                   a.status, a.page_count, a.error_msg, a.updated_at,
                                   (SELECT COUNT(*) FROM factors f WHERE f.article_id = a.article_id) AS factor_count,
                                   (SELECT COUNT(*) FROM blocked_records b WHERE b.article_id = a.article_id) AS blocked_count,
@@ -847,14 +1245,31 @@ def collect_status_snapshot(
                 ]
 
                 active_ids = {str(x.get("article_id", "")) for x in active_articles}
+                if active_ids:
+                    placeholders = ",".join("?" for _ in active_ids)
+                    sources = {
+                        str(row["article_id"]): dict(row)
+                        for row in conn.execute(
+                            f"""SELECT article_id, region, source_type, priority_weight
+                                FROM articles WHERE article_id IN ({placeholders})""",
+                            tuple(active_ids),
+                        )
+                    }
+                    for article in active_articles:
+                        article.update(sources.get(str(article.get("article_id")), {}))
                 up_next_raw = conn.execute(
-                    """SELECT article_id, work_id, source_kind, title, url, status, page_count, updated_at
+                    """SELECT article_id, work_id, source_kind, title, url, status, page_count, updated_at,
+                              region, source_type, priority_weight
                        FROM articles
                        WHERE status IN ('READY', 'PENDING')
-                       ORDER BY updated_at ASC, article_id ASC
-                       LIMIT 20"""
+                       ORDER BY priority_weight DESC, updated_at ASC, article_id ASC
+                       LIMIT ?""",
+                    (12 + len(active_ids),),
                 ).fetchall()
                 up_next_articles = [dict(r) for r in up_next_raw if r["article_id"] not in active_ids][:12]
+
+    for article in active_articles:
+        _fill_source_fields(article)
 
     next_search = sched_cursor.get("next_search") or 0
     cooldown_left = max(0, int(float(next_search) - time.time())) if next_search else 0
@@ -879,6 +1294,9 @@ def collect_status_snapshot(
         "stop_file_present": stop_exists,
         "search_cooldown_seconds": cooldown_left,
         "queue": queue,
+        "region_stats": region_stats,
+        "target_domestic_ratio": settings["scheduler"]["domestic_ratio"],
+        "factor_colors": factor_colors,
         "counts": counts,
         "spend": spend,
         "token_breakdown": tok_breakdown,
@@ -1218,6 +1636,41 @@ INDEX_HTML = r"""<!doctype html>
     background: rgba(16,185,129,.08); border: 1px solid rgba(16,185,129,.3); border-radius: 7px;
     padding: 8px 10px; font-size: 12px; color: #d1fae5; margin-top: 8px; line-height: 1.5;
   }
+  .cluster { display:flex; align-items:center; flex-wrap:wrap; gap:7px; }
+  .grade, .region, .weight, .score {
+    display:inline-flex; align-items:center; white-space:nowrap; font:500 12px/1.5 var(--mono);
+    padding:2px 8px; border-radius:999px; border:1px solid var(--border); color:#cbd5e1;
+    background:#17202b;
+  }
+  .green, .cn { color:#6ee7bd; background:#10302b; border-color:#225847; }
+  .yellow { color:#fcd476; background:#352b18; border-color:#644820; }
+  .red { color:#ff9d95; background:#391e23; border-color:#73363b; }
+  .overseas { color:#77d7ff; background:#102c42; border-color:#215373; }
+  .grade[aria-pressed=true], button.grade:hover { outline:1px solid currentColor; outline-offset:1px; }
+  .factor-tags { margin-top:6px; gap:4px; }
+  .grading { margin:12px 0; padding:10px; background:#101620; border-radius:8px; font-size:12px; }
+  .grading p { color:#b8c5d5; line-height:1.6; overflow-wrap:anywhere; }
+  #libFilters { flex-basis:100%; }
+  #libRegion { width:auto; font-size:12px; padding:4px 10px; border-radius:20px; }
+  #regionRatioCard { margin-bottom:16px; font-size:13px; font-variant-numeric:tabular-nums; }
+  .ratio-grid { display:grid; grid-template-columns:1fr 1fr; gap:28px; }
+  .ratio-grid label { margin:0; display:inline-flex; align-items:center; gap:6px; }
+  #ratioForm { display:grid; gap:11px; border-left:1px solid var(--border); padding-left:24px; }
+  #domestic_ratio { flex:1; min-width:100px; width:auto; padding:0; accent-color:#43d6a5; }
+  #academic_weight { width:72px; padding:5px; }
+  #ratioForm button[type=submit] { margin-left:auto; }
+  .ratio-track { position:relative; margin:34px 2px 14px; height:12px; border-radius:6px; background:#273241; }
+  #cnFill { height:100%; border-radius:inherit; background:#34d399; transition:width .25s; }
+  #ratioTick { position:absolute; top:-5px; bottom:-5px; width:2px; background:white; box-shadow:0 0 0 1px #101620; }
+  #ratioTarget { position:absolute; bottom:21px; transform:translateX(-50%); color:#edf4ff; white-space:nowrap; font:12px var(--mono); }
+  #sourceMix { margin-top:12px; color:var(--muted); font-size:12px; }
+  .toast.show { position:fixed; z-index:1200; right:18px; bottom:18px; max-width:90vw; pointer-events:none; }
+  @media(max-width:980px) {
+    .ratio-grid { grid-template-columns:1fr; gap:16px; }
+    #ratioForm { border-left:0; border-top:1px solid var(--border); padding:14px 0 0; }
+    #factorLibModal .modal-toolbar { max-height:28vh; overflow:auto; }
+    #libFactorsView { grid-template-rows:1fr 1fr; grid-template-columns:minmax(0,1fr); }
+  }
 </style>
 </head>
 <body>
@@ -1333,6 +1786,46 @@ INDEX_HTML = r"""<!doctype html>
       <div class="kpi-sub"><span id="kpiReady">待跑 0 / 拦截 0</span><span id="kpiCooldown">搜索就绪</span></div>
     </div>
   </div>
+
+  <section class="card" id="regionRatioCard">
+    <h2 class="sec-title cluster">
+      <span><span id="ratioTitle">国内 / 海外文章占比与 9:1 配比</span></span>
+      <span class="cluster" id="ratioScopes">
+        <button class="cat-chip active" data-scope="all">全部文献</button>
+        <button class="cat-chip" data-scope="done">已完成</button>
+        <button class="cat-chip" data-scope="pending">排队待读</button>
+      </span>
+    </h2>
+    <div class="ratio-grid">
+      <div>
+        <div class="ratio-track" id="ratioTrack">
+          <div id="cnFill"></div><span id="ratioTick"></span><span id="ratioTarget"></span>
+        </div>
+        <div class="cluster" style="justify-content:space-between">
+          <strong class="region cn" id="cnCount"></strong>
+          <strong class="region overseas" id="overseasCount"></strong>
+        </div>
+        <div id="sourceMix" class="cluster"></div>
+      </div>
+      <form id="ratioForm">
+        <div class="cluster" id="ratioPresets">
+          <button type="button" class="cat-chip" data-pct="90">9:1 (默认)</button>
+          <button type="button" class="cat-chip" data-pct="80">8:2</button>
+          <button type="button" class="cat-chip" data-pct="70">7:3</button>
+          <button type="button" class="cat-chip" data-pct="100">10:0 纯国内</button>
+        </div>
+        <div class="cluster">
+          <input type="range" id="domestic_ratio" min="0" max="100" step="0.01" value="90" aria-label="国内目标占比">
+          <output for="domestic_ratio" id="ratioPreview"></output>
+        </div>
+        <label><input type="checkbox" id="cn_sources_enabled" checked>开启国内金工与私募源 (私募排排网/好买/华年)</label>
+        <div class="cluster">
+          <label>高校/会议降权系数 <input id="academic_weight" type="number" min="0.1" max="2" step="any" value="0.6" required></label>
+          <button type="submit" class="primary" id="applyRatio">应用配比</button>
+        </div>
+      </form>
+    </div>
+  </section>
 
   <div class="grid">
     <!-- Left: Interactive Controls -->
@@ -1564,6 +2057,7 @@ INDEX_HTML = r"""<!doctype html>
             <button type="button" style="padding:3px 9px;font-size:12px;" onclick="openFactorLib('factors')">📚 查看全部因子库 →</button>
           </span>
         </h2>
+        <div class="cluster" id="factorColors" style="margin-bottom:10px"></div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -1653,6 +2147,12 @@ INDEX_HTML = r"""<!doctype html>
       <label id="libVerifiedWrap" style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);font-size:12px;">
         <input id="libOnlyVerified" type="checkbox" onchange="libState.page=1;loadLibData()" /> 仅看证据核验 ✓
       </label>
+      <div class="cluster" id="libFilters">
+        <div class="cluster" id="libColors"></div>
+        <select id="libRegion" aria-label="文章区域" onchange="libState.page=1;loadLibData()">
+          <option value="">全部区域</option><option value="cn">🇨🇳 国内</option><option value="overseas">🌍 海外</option>
+        </select>
+      </div>
     </div>
 
     <div class="modal-body" id="libFactorsView">
@@ -1753,6 +2253,8 @@ const libState = {
   tab: 'factors',
   q: '',
   category: '',
+  color: '',
+  request: 0,
   verified: '',
   page: 1,
   pageSize: 25,
@@ -1887,7 +2389,7 @@ function renderAgents(data) {
 
   function row(a, ongoing) {
     const title = escHtml(a.target || '未命名');
-    const link = /^https?:[/][/]/i.test(a.url || '')
+    const link = httpLink(a.url)
       ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener noreferrer">${title} ↗</a>` : title;
     const time = ongoing ? '进行中 · ' + timer(a) : escHtml(fmtLocalTime(a.ts));
     const details = [a.detail];
@@ -1951,7 +2453,7 @@ function renderTokenRate(st) {
   const maxVal = Math.max(100, ...rateHistory);
   $('rateSpark').innerHTML = rateHistory.map(v => {
     const h = v > 0 ? Math.max(18, Math.round((v / maxVal) * 100)) : 10;
-    return `<span class="spark-bar ${v > 0 ? 'hot' : ''}" style="height:${h}%" title="${fmtRate(v)}"></span>`;
+    return `<span class="spark-bar ${v > 0 ? 'hot' : ''}" style="height:${escHtml(h)}%" title="${escHtml(fmtRate(v))}"></span>`;
   }).join('');
 }
 
@@ -2006,18 +2508,19 @@ function renderArticlesPanel(st) {
       const pages = (a.selected_pages && a.selected_pages.length)
         ? `精选页 P${a.selected_pages.join(',')}`
         : (a.page_count ? `${a.page_count}页` : '');
-      const titleHtml = a.url
-        ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title || a.work_id)}</a>`
+      const titleHtml = httpLink(a.url)
+        ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escHtml(a.title || a.work_id)}</a>`
         : escHtml(a.title || a.work_id);
       return `<div class="art-item live">
         <div class="art-main">
           <div class="art-title">${titleHtml}</div>
           <div class="art-meta">
+            ${regionBadge(a.region)} ${weightBadge(a.priority_weight)}
             <span>${escHtml(a.worker_id || 'agent')}</span>
             <span>${escHtml(a.source_kind || '')}</span>
             <span>${escHtml(a.work_id || '')}</span>
             ${pages ? `<span>${escHtml(pages)}</span>` : ''}
-            <span>已读 ${elapsed}s</span>
+            <span>已读 ${escHtml(elapsed)}s</span>
           </div>
         </div>
         <span class="stage-tag ${stageBadgeClass(a.stage)}">${escHtml(a.stage || '处理中')}</span>
@@ -2033,8 +2536,8 @@ function renderArticlesPanel(st) {
     }
     box.innerHTML = recent.map(a => {
       const cls = a.status === 'DONE' ? 'done' : 'fail';
-      const titleHtml = a.url
-        ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title || a.work_id)}</a>`
+      const titleHtml = httpLink(a.url)
+        ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escHtml(a.title || a.work_id)}</a>`
         : escHtml(a.title || a.work_id);
       const resText = a.status === 'DONE'
         ? `+${a.factor_count || 0} 因子 · 拦截 ${a.blocked_count || 0}`
@@ -2043,10 +2546,11 @@ function renderArticlesPanel(st) {
         <div class="art-main">
           <div class="art-title">${titleHtml}</div>
           <div class="art-meta">
+            ${regionBadge(a.region)} ${weightBadge(a.priority_weight)}
             <span>${escHtml(fmtLocalTime(a.updated_at))}</span>
             <span>${escHtml(a.work_id || '')}</span>
             <span>${escHtml(resText)}</span>
-            ${a.tokens ? `<span>${fmtNum(a.tokens)} tok</span>` : ''}
+            ${a.tokens ? `<span>${escHtml(fmtNum(a.tokens))} tok</span>` : ''}
           </div>
         </div>
         <span class="stage-tag ${cls}">${escHtml(a.status)}</span>
@@ -2060,16 +2564,17 @@ function renderArticlesPanel(st) {
     return;
   }
   box.innerHTML = next.map(a => {
-    const titleHtml = a.url
-      ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener">${escHtml(a.title || a.work_id)}</a>`
+    const titleHtml = httpLink(a.url)
+      ? `<a href="${escHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escHtml(a.title || a.work_id)}</a>`
       : escHtml(a.title || a.work_id);
     return `<div class="art-item">
       <div class="art-main">
         <div class="art-title">${titleHtml}</div>
         <div class="art-meta">
+          ${regionBadge(a.region)} ${weightBadge(a.priority_weight)}
           <span>${escHtml(a.source_kind || '')}</span>
           <span>${escHtml(a.work_id || '')}</span>
-          ${a.page_count ? `<span>${a.page_count}页</span>` : ''}
+          ${a.page_count ? `<span>${escHtml(a.page_count)}页</span>` : ''}
         </div>
       </div>
       <span class="stage-tag queue">${escHtml(a.status)}</span>
@@ -2077,7 +2582,140 @@ function renderArticlesPanel(st) {
   }).join('');
 }
 
-function openFactorLib(tab = 'factors', focusFactorId = null) {
+const sourceLabels = {
+  private_fund: '私募/华年', industry_quant: '好买/国内金工', broker_research: '券商研报',
+  academic_paper: '高校论文(降权)', conference: '会议研讨会(降权)'
+};
+const grades = {
+  green: ['🟢', '绿', '高价值'], yellow: ['🟡', '黄', '待复核'], red: ['🔴', '红', '低适配/风险']
+};
+let ratioScope = 'all';
+
+function httpLink(url) {
+  if (typeof url !== 'string' || !/^https?:[/][/]/i.test(url)) return false;
+  try { return !!new URL(url).hostname; } catch { return false; }
+}
+
+function renderRatio(st) {
+  if (!st) return;
+  const stats = st.region_stats;
+  const block = stats[ratioScope];
+  const pct = Number((st.target_domestic_ratio * 100).toFixed(2));
+  const ratio = pct % 10 === 0 ? (pct / 10) + ':' + (10 - pct / 10) : pct + '% 国内';
+  $('ratioTitle').textContent = '国内 / 海外文章占比与 ' + ratio + ' 配比';
+  $('ratioTick').style.left = pct + '%';
+  $('ratioTarget').style.left = 'clamp(64px,' + pct + '%,100% - 64px)';
+  $('ratioTarget').textContent = '目标 ' + ratio;
+  $('cnFill').style.width = block.cn_pct + '%';
+  $('ratioTrack').style.background = block.total ? '#38bdf8' : '';
+  $('cnCount').textContent = '国内 ' + block.cn + ' 篇 (' + block.cn_pct + '%)';
+  $('overseasCount').textContent = '海外 ' + block.overseas + ' 篇 (' + block.overseas_pct + '%)';
+  $('sourceMix').innerHTML = '全库来源 ' + Object.entries(sourceLabels).map(([key,label]) =>
+    `<span class="weight">${escHtml(label)} · ${escHtml(stats.by_source_type[key] || 0)}</span>`).join('');
+  for (const b of $('ratioScopes').children) {
+    b.classList.toggle('active', b.dataset.scope === ratioScope);
+    b.setAttribute('aria-pressed', b.dataset.scope === ratioScope);
+  }
+}
+
+function previewRatio(value) {
+  $('domestic_ratio').value = value;
+  const pct = Number($('domestic_ratio').value);
+  $('ratioPreview').textContent = '国内 ' + pct + '% : 海外 ' + Number((100 - pct).toFixed(2)) + '%';
+  for (const b of $('ratioPresets').children) b.classList.toggle('active', Number(b.dataset.pct) === pct);
+}
+$('ratioScopes').onclick = e => {
+  if (!e.target.dataset.scope) return;
+  ratioScope = e.target.dataset.scope;
+  renderRatio(lastStatus);
+};
+$('ratioPresets').onclick = e => {
+  if (e.target.dataset.pct) previewRatio(e.target.dataset.pct);
+};
+$('domestic_ratio').oninput = e => previewRatio(e.target.value);
+$('ratioForm').onsubmit = async e => {
+  e.preventDefault();
+  const scheduler = {
+    domestic_ratio: Number($('domestic_ratio').value) / 100,
+    cn_sources_enabled: $('cn_sources_enabled').checked,
+    academic_weight: Number($('academic_weight').value)
+  };
+  $('applyRatio').disabled = true;
+  try {
+    await api('/api/config', {method:'POST', body:JSON.stringify({scheduler})});
+    showToast('配比与来源设置已生效');
+    await refreshStatus();
+  } catch (err) { showToast(err.message, false); }
+  finally { $('applyRatio').disabled = false; }
+};
+
+function regionBadge(region) {
+  if (region === 'cn') return '<span class="region cn">国内</span>';
+  if (region === 'overseas') return '<span class="region overseas">海外</span>';
+  return '<span class="region">区域未知</span>';
+}
+function weightBadge(value) {
+  return `<span class="weight">权重 ${escHtml(value == null ? '—' : Number(value).toFixed(1))}</span>`;
+}
+function factorTags(f) {
+  const color = Object.hasOwn(grades, f.status_color) ? f.status_color : 'yellow';
+  const [icon, name, meaning] = grades[color];
+  const score = f.team_impact_score == null ? '—' : Number(f.team_impact_score).toFixed(1) + '分';
+  return `<div class="cluster factor-tags">
+    <span class="grade ${escHtml(color)}" title="${escHtml(f.color_reason)}">${icon} ${name} · ${meaning}</span>
+    ${regionBadge(f.article_region)}<span class="score" title="团队价值分">${escHtml(score)}</span></div>`;
+}
+function colorButtons(counts, library = false) {
+  const all = library ? `<button class="cat-chip ${libState.color ? '' : 'active'}" data-color="">全部颜色</button>` : '';
+  return all + Object.entries(grades).map(([key,[icon,name]]) => {
+    const count = escHtml(counts[key] || 0);
+    return `<button class="grade ${key}" data-color="${key}" aria-pressed="${library && libState.color === key}">
+      ${icon} ${name} ${library ? '(' + count + ')' : count}</button>`;
+  }).join('');
+}
+function resetLibFilters(color) {
+  clearTimeout(libState.timer);
+  libState.page = 1;
+  libState.category = '';
+  libState.q = '';
+  $('libSearch').value = '';
+  $('libRegion').value = '';
+  $('libOnlyVerified').checked = false;
+  libState.color = color;
+}
+$('factorColors').onclick = e => {
+  if (!e.target.dataset.color) return;
+  openFactorLib('factors', null, e.target.dataset.color);
+};
+$('libColors').onclick = e => {
+  if (e.target.dataset.color === undefined) return;
+  libState.color = e.target.dataset.color;
+  libState.page = 1;
+  loadLibData();
+};
+function renderLibFilters(data) {
+  $('libColors').innerHTML = colorButtons(data.color_counts, true);
+  $('libRegion').options[1].textContent = '🇨🇳 国内 (' + data.region_counts.cn + ')';
+  $('libRegion').options[2].textContent = '🌍 海外 (' + data.region_counts.overseas + ')';
+}
+$('libFactorDetail').onclick = async e => {
+  const color = e.target.dataset.grade;
+  if (!color) return;
+  const group = e.target.parentElement;
+  const reason = $('manualReason').value.trim() || '人工标' + grades[color][1];
+  const body = {factor_id:libState.selectedId, status_color:color, color_reason:reason};
+  for (const button of group.children) button.disabled = true;
+  try {
+    const result = await api('/api/factors/color', {method:'POST', body:JSON.stringify(body)});
+    $('factorColors').innerHTML = colorButtons(result.color_counts);
+    showToast('已保存' + grades[color][1] + '色分级');
+    await Promise.all([loadLibData(), refreshStatus()]);
+  } catch (err) { showToast(err.message, false); }
+  finally { for (const button of group.children) button.disabled = false; }
+};
+
+function openFactorLib(tab = 'factors', focusFactorId = null, color = '') {
+  if (tab === 'factors') resetLibFilters(color);
   libState.open = true;
   libState.selectedId = focusFactorId || libState.selectedId;
   $('factorLibModal').classList.add('open');
@@ -2097,6 +2735,7 @@ function switchLibTab(tab) {
   $('libGapsView').style.display = tab === 'gaps' ? 'grid' : 'none';
   $('libCatChips').style.display = tab === 'factors' ? 'flex' : 'none';
   $('libVerifiedWrap').style.display = tab === 'factors' ? 'inline-flex' : 'none';
+  $('libFilters').style.display = tab === 'factors' ? 'flex' : 'none';
   $('libPager').style.display = tab === 'factors' ? 'flex' : 'none';
   loadLibData();
 }
@@ -2127,28 +2766,38 @@ function changeLibPage(delta) {
 
 async function loadLibData() {
   if (!libState.open) return;
+  const request = ++libState.request;
   try {
     if (libState.tab === 'factors') {
       const params = new URLSearchParams({
         q: libState.q,
         category: libState.category,
+        color: libState.color,
+        region: $('libRegion').value,
         verified: $('libOnlyVerified').checked ? '1' : '',
         page: String(libState.page),
         page_size: String(libState.pageSize),
       });
       const data = await api('/api/factors?' + params.toString());
+      if (request !== libState.request) return;
+      renderLibFilters(data);
       libState.total = data.total || 0;
+      const maxPage = Math.max(1, Math.ceil(libState.total / libState.pageSize));
+      if (libState.page > maxPage) {
+        libState.page = maxPage;
+        return loadLibData();
+      }
       libState.items = data.items || [];
       $('libTotalCnt').textContent = data.all_total || 0;
       renderLibCategoryChips(data.all_total || 0, data.category_counts || {});
       renderLibFactorsTable();
-      const maxPage = Math.max(1, Math.ceil(libState.total / libState.pageSize));
       $('libPagerInfo').textContent = `共 ${libState.total} 条匹配（总库 ${data.all_total || 0} 条 · 证据核验 ${data.verified_total || 0} 条） · 第 ${libState.page} / ${maxPage} 页`;
       $('libPrevBtn').disabled = libState.page <= 1;
       $('libNextBtn').disabled = libState.page >= maxPage;
     } else {
       const params = new URLSearchParams({ q: libState.q, limit: '120' });
       const data = await api('/api/operator-gaps?' + params.toString());
+      if (request !== libState.request) return;
       $('libGapCnt').textContent = data.total || 0;
       renderLibGaps(data);
     }
@@ -2159,11 +2808,11 @@ async function loadLibData() {
 
 function renderLibCategoryChips(allTotal, counts) {
   const chips = [
-    `<span class="cat-chip ${!libState.category ? 'active' : ''}" onclick="setLibCategory('')">全部 (${allTotal})</span>`
+    `<span class="cat-chip ${!libState.category ? 'active' : ''}" onclick="setLibCategory('')">全部 (${escHtml(allTotal)})</span>`
   ];
   for (const c of CATS) {
     const cnt = counts[c] || 0;
-    chips.push(`<span class="cat-chip ${libState.category === c ? 'active' : ''}" onclick="setLibCategory('${c}')">${c} (${cnt})</span>`);
+    chips.push(`<span class="cat-chip ${libState.category === c ? 'active' : ''}" onclick="setLibCategory('${c}')">${c} (${escHtml(cnt)})</span>`);
   }
   $('libCatChips').innerHTML = chips.join('');
 }
@@ -2179,9 +2828,9 @@ function renderLibFactorsTable() {
   libState.selectedId = chosen.factor_id;
 
   body.innerHTML = libState.items.map(f => `
-    <tr class="${f.factor_id === libState.selectedId ? 'sel' : ''}" onclick="selectLibFactor('${escHtml(f.factor_id)}')">
+    <tr class="${f.factor_id === libState.selectedId ? 'sel' : ''}" data-id="${escHtml(f.factor_id)}" onclick="selectLibFactor(this.dataset.id)">
       <td class="mono" style="white-space:nowrap;color:var(--muted)">${escHtml(fmtLocalTime(f.created_at))}</td>
-      <td><div style="font-weight:500;">${escHtml(f.name_cn)}</div><div style="font-size:11px;color:var(--muted);font-family:var(--mono);">${escHtml(f.name_en || f.factor_id)}</div></td>
+      <td><div style="font-weight:500;">${escHtml(f.name_cn)}</div><div style="font-size:11px;color:var(--muted);font-family:var(--mono);">${escHtml(f.name_en || f.factor_id)}</div>${factorTags(f)}</td>
       <td class="mono" style="white-space:nowrap;">${escHtml(f.category)} · ${escHtml(f.frequency)}</td>
       <td class="expr">${escHtml(f.formula_expr)}</td>
       <td class="mono">${f.evidence_verified ? '✓' : '-'}</td>
@@ -2234,11 +2883,23 @@ function renderLibFactorDetail(f) {
         <div style="font-size:15px;font-weight:600;">${escHtml(f.name_cn)}</div>
         <div style="font-size:12px;color:var(--muted);font-family:var(--mono);margin-top:2px;">${escHtml(f.factor_id)} · ${escHtml(f.trust_tier || 'C')}级 · ${f.evidence_verified ? '✓ 证据核验通过' : '未核验'}</div>
       </div>
-      <button type="button" style="padding:4px 10px;font-size:12px;" onclick="copyDslExpr('${escHtml(f.factor_id)}')">📋 复制 DSL</button>
+      <button type="button" style="padding:4px 10px;font-size:12px;" data-id="${escHtml(f.factor_id)}" onclick="copyDslExpr(this.dataset.id)">📋 复制 DSL</button>
+    </div>
+    <div class="grading">
+      ${factorTags(f)}
+      <p>${f.color_manual ? '人工分级' : '自动分级'} · ${escHtml(f.color_reason || '暂无分级理由')}</p>
+      <p>团队价值分 ${escHtml(f.team_impact_score ?? '—')} / 10 ·
+        ${escHtml(sourceLabels[f.article_source_type] || f.article_source_type)} ${weightBadge(f.article_priority_weight)}</p>
+      <input id="manualReason" type="text" maxlength="500" placeholder="人工改色理由（选填）" aria-label="人工改色理由">
+      <div class="cluster" style="margin-top:8px">
+        <button class="grade green" data-grade="green">🟢 标绿</button>
+        <button class="grade yellow" data-grade="yellow">🟡 标黄</button>
+        <button class="grade red" data-grade="red">🔴 标红</button>
+      </div>
     </div>
     <div class="dsl-box">${escHtml(f.formula_expr)}</div>
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">
-      来源论文：${paperUrl ? `<a href="${escHtml(paperUrl)}" target="_blank" rel="noopener" style="color:#93c5fd;">${escHtml(paperTitle)}</a>` : escHtml(paperTitle)}
+      来源论文：${httpLink(paperUrl) ? `<a href="${escHtml(paperUrl)}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;">${escHtml(paperTitle)}</a>` : escHtml(paperTitle)}
       ${defPage ? ` (P${escHtml(defPage)})` : ''}
     </div>
     ${evText ? `<div class="ev-box"><strong>原文定义证据${defPage ? ` (P${escHtml(defPage)})` : ''}：</strong><br/>${escHtml(evText)}</div>` : ''}
@@ -2251,7 +2912,7 @@ function renderLibGaps(data) {
   $('libGapsSummaryBody').innerHTML = sum.map(g => `
     <tr>
       <td class="mono" style="color:#fcd34d;font-weight:600;">${escHtml(g.operator_name)}</td>
-      <td class="mono">${g.count}</td>
+      <td class="mono">${escHtml(g.count)}</td>
       <td class="expr">${escHtml(g.suggested_signature || '-')}</td>
       <td class="mono" style="color:var(--muted);">${escHtml(g.required_fields || '-')}</td>
     </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">暂无算子缺口</td></tr>';
@@ -2321,8 +2982,8 @@ function renderTimeGauge(st) {
   const poolW = proc.running ? wActive : Math.max(1, Math.min(wMax, Number($('workers').value) || wMax));
   const spPool = splitPool(poolW, scoutWorkersConfigured);
   $('workerSummary').innerHTML = proc.running
-    ? `总池 <strong style="color:var(--text)">${poolW} 个 ${eng} Agent</strong>（<span style="color:#7dd3fc">${spPool.scouts} 找论文</span> + <span style="color:#86efac">${spPool.readers} 读论文</span>）`
-    : `未运行 · 已配 <strong style="color:var(--text)">${poolW} 个 ${eng} Agent</strong>（${spPool.scouts} 找论文 + ${spPool.readers} 读论文）`;
+    ? `总池 <strong style="color:var(--text)">${escHtml(poolW)} 个 ${escHtml(eng)} Agent</strong>（<span style="color:#7dd3fc">${escHtml(spPool.scouts)} 找论文</span> + <span style="color:#86efac">${escHtml(spPool.readers)} 读论文</span>）`
+    : `未运行 · 已配 <strong style="color:var(--text)">${escHtml(poolW)} 个 ${escHtml(eng)} Agent</strong>（${escHtml(spPool.scouts)} 找论文 + ${escHtml(spPool.readers)} 读论文）`;
   const dotsTotal = Math.min(50, wMax);
   let html = '';
   for (let i = 0; i < dotsTotal; i++) {
@@ -2382,6 +3043,8 @@ function showToast(msg, ok = true) {
   const el = $('toast');
   el.textContent = msg;
   el.className = 'toast show ' + (ok ? 'ok' : 'err');
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(() => el.classList.remove('show'), 4000);
 }
 
 function setBudgetPreset(rmb) {
@@ -2491,6 +3154,9 @@ async function api(path, opts = {}) {
 
 async function loadConfig() {
   const cfg = await api('/api/config');
+  previewRatio((cfg.scheduler.domestic_ratio * 100).toFixed(2));
+  $('cn_sources_enabled').checked = cfg.scheduler.cn_sources_enabled;
+  $('academic_weight').value = cfg.scheduler.academic_weight;
   $('daily_rmb').value = cfg.scheduler.daily_rmb;
   $('max_cost_rmb').value = cfg.budget.max_cost_rmb;
   $('daily_tokens').value = cfg.scheduler.daily_tokens;
@@ -2598,6 +3264,8 @@ async function refreshStatus() {
   try {
     const [st, lg] = await Promise.all([api('/api/status'), api('/api/logs')]);
     lastStatus = st;
+    renderRatio(st);
+    $('factorColors').innerHTML = colorButtons(st.factor_colors);
     if (st.process && st.process.server_now) {
       clockOffsetMs = Number(st.process.server_now) * 1000 - Date.now();
     }
@@ -2676,7 +3344,7 @@ async function refreshStatus() {
       ? `搜论文冷却 ${Math.ceil(st.search_cooldown_seconds / 60)}m`
       : '搜索就绪';
 
-    $('queuePills').innerHTML = Object.entries(q).map(([k, v]) => `<span class="pill">${k}: ${v}</span>`).join('')
+    $('queuePills').innerHTML = Object.entries(q).map(([k, v]) => `<span class="pill">${escHtml(k)}: ${escHtml(v)}</span>`).join('')
       || '<span class="pill">队列为空</span>';
 
     const errs = Object.entries(st.errors || {});
@@ -2689,21 +3357,21 @@ async function refreshStatus() {
 
     $('runsBody').innerHTML = (st.recent_runs || []).map(r => `
       <tr>
-        <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${r.started_at || ''}">${fmtLocalTime(r.started_at)}</td>
-        <td class="mono">${r.run_id}</td>
-        <td class="mono">${r.model}</td>
-        <td class="mono">${r.max_workers}</td>
-        <td class="mono">${r.articles_done}/${r.articles_attempted}</td>
-        <td class="mono">${r.factors_accepted}/${r.records_blocked}/${r.operator_gaps_found}</td>
-        <td class="mono">${fmtNum(r.total_tokens)}</td>
-        <td class="mono">¥${Number(r.total_cost_rmb || 0).toFixed(4)}</td>
-        <td class="mono">${Number(r.wall_seconds || 0).toFixed(1)}s</td>
+        <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${escHtml(r.started_at || '')}">${escHtml(fmtLocalTime(r.started_at))}</td>
+        <td class="mono">${escHtml(r.run_id)}</td>
+        <td class="mono">${escHtml(r.model)}</td>
+        <td class="mono">${escHtml(r.max_workers)}</td>
+        <td class="mono">${escHtml(r.articles_done)}/${escHtml(r.articles_attempted)}</td>
+        <td class="mono">${escHtml(r.factors_accepted)}/${escHtml(r.records_blocked)}/${escHtml(r.operator_gaps_found)}</td>
+        <td class="mono">${escHtml(fmtNum(r.total_tokens))}</td>
+        <td class="mono">¥${escHtml(Number(r.total_cost_rmb || 0).toFixed(4))}</td>
+        <td class="mono">${escHtml(Number(r.wall_seconds || 0).toFixed(1))}s</td>
       </tr>`).join('') || '<tr><td colspan="9" style="color:var(--muted)">暂无记录</td></tr>';
 
     $('factorsBody').innerHTML = (st.recent_factors || []).map(f => `
-      <tr style="cursor:pointer;" onclick="openFactorLib('factors', '${escHtml(f.factor_id)}')" title="点击在因子库中查看完整 18 字段详情">
+      <tr style="cursor:pointer;" data-id="${escHtml(f.factor_id)}" onclick="openFactorLib('factors', this.dataset.id)" title="点击在因子库中查看完整 18 字段详情">
         <td class="mono" style="white-space:nowrap;color:var(--muted)" title="${escHtml(f.created_at || '')}">${escHtml(fmtLocalTime(f.created_at))}</td>
-        <td>${escHtml(f.name_cn)}</td>
+        <td>${escHtml(f.name_cn)}${factorTags(f)}</td>
         <td class="mono">${escHtml(f.category)} · ${escHtml(f.frequency)}</td>
         <td class="expr">${escHtml(f.formula_expr)}</td>
         <td class="mono">${f.evidence_verified ? '✓' : '-'}</td>
@@ -2819,6 +3487,8 @@ def make_handler(
                         q=(qs.get("q") or [""])[0],
                         category=(qs.get("category") or [""])[0],
                         verified=(qs.get("verified") or [""])[0],
+                        color=(qs.get("color") or [""])[0],
+                        region=(qs.get("region") or [""])[0],
                         page=int((qs.get("page") or ["1"])[0] or "1"),
                         page_size=int((qs.get("page_size") or ["25"])[0] or "25"),
                     )
@@ -2856,6 +3526,21 @@ def make_handler(
             path = urlparse(self.path).path
             try:
                 payload = self._read_json()
+                if path == "/api/factors/color":
+                    fid = payload.get("factor_id")
+                    color = payload.get("status_color")
+                    reason = payload.get("color_reason", "")
+                    if not isinstance(fid, str) or not fid.strip() or color not in VALID_FACTOR_COLORS:
+                        raise ValueError("请提供有效的 factor_id 和 green / yellow / red 分级")
+                    if not isinstance(reason, str):
+                        raise ValueError("color_reason 必须是字符串")
+                    try:
+                        result = update_factor_color_safe(db_path, fid, color, reason)
+                    except LookupError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json(result)
+                    return
                 if path == "/api/config":
                     updated = save_safe_settings(config_path, example_path, payload)
                     self._send_json(updated)
@@ -2880,10 +3565,15 @@ def make_handler(
                 if path == "/api/control/reset-cooldown":
                     sched_path = runs_dir / "schedule.json"
                     runs_dir.mkdir(parents=True, exist_ok=True)
-                    cur = json.loads(sched_path.read_text(encoding="utf-8")) if sched_path.is_file() else {}
+                    try:
+                        cur = json.loads(sched_path.read_text(encoding="utf-8")) if sched_path.is_file() else {}
+                    except (OSError, ValueError):
+                        cur = {}
                     cur["next_search"] = 0
                     cur["next_crossref"] = 0
                     cur["next_reports"] = 0
+                    cur["next_cn"] = 0
+                    cur["next_cn_sources"] = 0
                     sched_path.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
                     self._send_json({"ok": True, "schedule": cur})
                     return

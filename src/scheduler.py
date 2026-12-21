@@ -12,6 +12,8 @@ from pathlib import Path
 
 from . import PACKAGE_ROOT
 from .activity import AgentActivityTracker
+from .cn_sources import CN_INBOX_CHANNELS, ingest_cn_industry_sources
+from .source_policy import compute_region_quota
 from .crossref import ingest_crossref, ingest_bibtex
 from .reports_feed import refresh
 from .dashboard import render
@@ -154,6 +156,8 @@ class Scheduler:
         scouts, readers = split_agent_pool(self.total_workers, self.settings.get("scout_workers", 5))
         self._effective_scouts = scouts
         self.runner.max_workers = readers
+        self.store.academic_weight = self.settings.get('academic_weight', 0.6)
+        self.runner.config.setdefault('scheduler', {})['domestic_ratio'] = self.settings.get('domestic_ratio', 0.9)
 
     def _reload_live_settings(self):
         if self.config_path and self.config_path.is_file():
@@ -163,7 +167,7 @@ class Scheduler:
                 for key in (
                     'scout_workers', 'continuous_search', 'search_hours', 'search_results',
                     'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
-                    'daily_rmb', 'daily_tokens',
+                    'daily_rmb', 'daily_tokens', 'domestic_ratio', 'cn_sources_enabled', 'academic_weight',
                 ):
                     if key in sched:
                         self.settings[key] = sched[key]
@@ -214,7 +218,7 @@ class Scheduler:
 
     def _scout_step(self, name, action, detail="", *, agent_id="scout-local"):
         targets = {
-            "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
+            "cn_sources": "国内私募与金工研究", "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
             "eastmoney": "扫描东方财富研报", "catalog": "检索文献目录",
             "latest": "arXiv 最新论文", "history": "arXiv 历史论文",
             "crossref": "Crossref 通道 1",
@@ -295,7 +299,14 @@ class Scheduler:
             return
 
         keys = ing['arxiv_keywords']
-        count = cfg['search_results']
+        ratio = cfg.get('domestic_ratio', 0.9)
+
+        def overseas_limit(size):
+            if ratio >= 1:
+                return 0
+            return max(1, compute_region_quota(size, ratio)[1])
+
+        count = overseas_limit(cfg['search_results'])
         n = count - count // 2
         self._apply_worker_split()
         scout_workers = self._effective_scouts
@@ -318,6 +329,15 @@ class Scheduler:
                         write(self.cursor, s)
 
         def _run_eastmoney():
+            if cfg.get('cn_sources_enabled', True) and now >= s.get('next_cn', 0):
+                self._scout_step(
+                    'cn_sources',
+                    lambda: ingest_cn_industry_sources(self.store, self.folder / 'downloads/cn', cfg,
+                                                       on_progress=self.progress),
+                    agent_id=em_agent,
+                )
+                with self._lock:
+                    s['next_cn'] = time.time() + max(600, cfg['search_hours'] * 3600)
             if cfg.get('report_index') and time.time() >= s.get('next_reports', 0):
                 updated = self._scout_step(
                     'eastmoney',
@@ -335,7 +355,7 @@ class Scheduler:
                 )
 
         def _run_arxiv():
-            if time.time() < s.get('rate_limited_until', 0):
+            if not count or time.time() < s.get('rate_limited_until', 0):
                 return
             def search(keywords, offset, size):
                 return ingest_arxiv(self.store, self.folder / 'downloads/arxiv',
@@ -343,7 +363,7 @@ class Scheduler:
                                     start=offset, max_results=size, on_progress=self.progress)
             self.progress()
             ok = True
-            need_latest = (not continuous) or (time.time() >= s.get('next_latest', 0))
+            need_latest = count == 1 or (not continuous) or (time.time() >= s.get('next_latest', 0))
             if need_latest:
                 ok = self._scout_step(
                     'latest',
@@ -370,8 +390,9 @@ class Scheduler:
                 )
                 if ok:
                     with self._lock:
-                        more = self.result['history']['received'] == count - n
-                        offsets[keyword] = ((offset + count - n) % ((count - n) * cfg['history_pages'])
+                        received = self.result['history']['received']
+                        more = received >= count - n
+                        offsets[keyword] = ((offset + received) % (received * cfg['history_pages'])
                                             if more else 0)
                         s['keyword'] = (s.get('keyword', 0) + 1) % len(keys)
             arxiv_ok_holder[0] = ok
@@ -380,7 +401,8 @@ class Scheduler:
                     if '429' in str(self.errors.get('latest', '')) or '429' in str(self.errors.get('history', '')):
                         s['rate_limited_until'] = time.time() + self.retry_after
 
-        crossref_due = bool(cfg.get('crossref_results')) and (
+        cr_rows = overseas_limit(int(cfg['crossref_results'])) if cfg.get('crossref_results') else 0
+        crossref_due = bool(cr_rows) and (
             time.time() >= s.get('next_crossref', 0) or refill_due
         )
         cr_jobs: list[tuple[str, str, str, int]] = []
@@ -391,7 +413,6 @@ class Scheduler:
             with self._lock:
                 cr_offsets = s.setdefault('crossref_offsets', {})
                 pos = int(s.get('crossref_keyword', 0))
-                cr_rows = int(cfg['crossref_results'])
                 max_cr_offset = cr_rows * max(1, int(cfg.get('history_pages', 5)))
                 for idx, ag_id in enumerate(active_cr_agents):
                     kw = keys[(pos + idx) % len(keys)]
@@ -410,9 +431,9 @@ class Scheduler:
                 cr_ok[idx] = self._scout_step(
                     step_name,
                     lambda: ingest_crossref(
-                        self.store, self.folder / 'downloads/crossref', kw, cfg['crossref_results'], offset=off
+                        self.store, self.folder / 'downloads/crossref', kw, cr_rows, offset=off
                     ) if off else ingest_crossref(
-                        self.store, self.folder / 'downloads/crossref', kw, cfg['crossref_results']
+                        self.store, self.folder / 'downloads/crossref', kw, cr_rows
                     ),
                     detail,
                     agent_id=ag_id,
@@ -445,7 +466,7 @@ class Scheduler:
         self.retry_after = 600
         self.errors.clear()
         for channel in ("fxbaogao","hibor","eastmoney","yanbaocool","robo","wind",
-                        "ths","bloomberg","cninfo","scholar","other"):
+                        "ths","bloomberg","cninfo","scholar","other", *CN_INBOX_CHANNELS):
             (self.inbox / channel).mkdir(parents=True, exist_ok=True)
         self.result.clear()
         cfg = self.settings

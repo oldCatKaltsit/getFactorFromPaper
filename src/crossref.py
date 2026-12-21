@@ -9,6 +9,7 @@ import urllib.error
 from urllib.parse import urlencode
 from bs4 import BeautifulSoup
 
+from .source_policy import article_fields
 from .db import sha256_bytes, sha256_text
 from .ingest import _http_get
 
@@ -121,6 +122,7 @@ def _save_items(store, folder, items, filter_topic=True):
         parts = item.get("published", {}).get("date-parts", [[]])[0]
         added += store.upsert_article(
             article_id, doi, "crossref_abstract", title,
+            **article_fields("crossref_abstract", title),
             published="-".join(str(v).zfill(2) for v in parts),
             url="https://doi.org/" + doi, local_path=str(path), sha256=sha256_bytes(body),
             status="READY")

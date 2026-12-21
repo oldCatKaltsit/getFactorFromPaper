@@ -17,9 +17,11 @@ from typing import Any
 from . import PACKAGE_ROOT, PROMPTS_DIR
 from .activity import AgentActivityTracker
 from .db import StateStore
+from .dedup import DedupConfig, DedupDecision, FactorDeduplicator, pack_fingerprint
 from .dsl_checker import DSLChecker
 from .hooks import (
     canonical_factor_hash,
+    hook_check_duplicate,
     hook_export_outputs,
     hook_record_telemetry,
     hook_validate_dsl,
@@ -73,6 +75,149 @@ def hold_ocr_candidate(store, article, candidate, doc):
     return True
 
 
+def _format_dedup_reason(decision: DedupDecision) -> str:
+    parts = [f"因子在 {decision.stage} 阶段判定重复"]
+    if decision.reason:
+        parts.append(f"原因={decision.reason}")
+    if decision.matched_factor_id:
+        parts.append(f"命中={decision.matched_factor_id}")
+    if decision.similarity is not None:
+        parts.append(f"相似度={decision.similarity:.4f}")
+    return "，".join(parts)
+
+
+def _persist_factor_with_dedup(
+    *,
+    store: StateStore,
+    deduplicator: FactorDeduplicator | None,
+    commit_lock: threading.Lock | None,
+    article_id: str,
+    work_id: str,
+    meta: dict[str, Any],
+    ir: dict[str, Any],
+    cand: dict[str, Any],
+    evidence_verified: bool,
+) -> tuple[bool, bool]:
+    """Run L0/L1 (+ pluggable L2/L3) check, persist factor, and update dedup index.
+
+    Returns ``(inserted, blocked_as_duplicate)``.
+    """
+    # Compute L0/L1 fingerprint outside the commit lock for 50-way concurrency.
+    ver_before = deduplicator.index_version if deduplicator is not None else -1
+    decision = hook_check_duplicate(
+        deduplicator,
+        formula_expr=meta["formula_expr"],
+        frequency=meta["frequency"],
+        candidate_meta=meta,
+    )
+    if not decision.accepted:
+        store.record_blocked(
+            article_id=article_id,
+            work_id=work_id,
+            factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+            error_code=decision.error_code or f"E_DUPLICATE_{decision.stage}",
+            reason=_format_dedup_reason(decision),
+            raw_expr=meta["formula_expr"],
+            payload={**cand, "dedup": decision.to_meta_dict()},
+        )
+        return False, True
+
+    c_hash = canonical_factor_hash(meta["formula_expr"], meta["frequency"])
+    fp_blob = pack_fingerprint(decision.fingerprint) if decision.fingerprint is not None else None
+    panel_sig = (
+        deduplicator.panel_provider.panel_signature
+        if deduplicator is not None and deduplicator.panel_provider is not None
+        else ""
+    )
+    cache_sig = deduplicator.cache_signature if deduplicator is not None else ""
+    enforce_l0_db = bool(
+        deduplicator is not None and deduplicator.config.enabled and deduplicator.config.enable_l0
+    )
+
+    def _commit_critical() -> tuple[bool, bool]:
+        nonlocal decision
+        # Only re-check under commit lock when another worker mutated the index since pre-check.
+        if (
+            deduplicator is not None
+            and commit_lock is not None
+            and deduplicator.index_version != ver_before
+        ):
+            decision = hook_check_duplicate(
+                deduplicator,
+                formula_expr=meta["formula_expr"],
+                frequency=meta["frequency"],
+                candidate_meta=meta,
+                precomputed_fingerprint=decision.fingerprint,
+            )
+            if not decision.accepted:
+                store.record_blocked(
+                    article_id=article_id,
+                    work_id=work_id,
+                    factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                    error_code=decision.error_code or f"E_DUPLICATE_{decision.stage}",
+                    reason=_format_dedup_reason(decision),
+                    raw_expr=meta["formula_expr"],
+                    payload={**cand, "dedup": decision.to_meta_dict()},
+                )
+                return False, True
+
+        dedup_meta = decision.to_meta_dict()
+        if panel_sig:
+            dedup_meta["panel_signature"] = panel_sig
+        if cache_sig:
+            dedup_meta["cache_signature"] = cache_sig
+        inserted, actual_fid, conflict_fid = store.insert_factor_ex(
+            factor_id=meta["factor_id"],
+            canonical_hash=c_hash,
+            article_id=article_id,
+            work_id=work_id,
+            meta=meta,
+            ir=ir,
+            evidence_verified=evidence_verified,
+            status_color=ir["status_color"],
+            color_reason=ir["color_reason"],
+            team_impact_score=ir["team_impact_score"],
+            ast_hash=decision.ast_hash,
+            fingerprint_blob=fp_blob,
+            dedup_meta=dedup_meta,
+            enforce_unique_ast_hash=enforce_l0_db,
+        )
+        if not inserted and conflict_fid and enforce_l0_db:
+            db_dup = DedupDecision(
+                accepted=False,
+                stage="L0",
+                error_code="E_DUPLICATE_L0",
+                reason="L0_DB_AST_HASH_CONFLICT",
+                matched_factor_id=conflict_fid,
+                similarity=1.0,
+                ast_hash=decision.ast_hash,
+                canonical_ast_expr=decision.canonical_ast_expr,
+            )
+            store.record_blocked(
+                article_id=article_id,
+                work_id=work_id,
+                factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+                error_code="E_DUPLICATE_L0",
+                reason=_format_dedup_reason(db_dup),
+                raw_expr=meta["formula_expr"],
+                payload={**cand, "dedup": db_dup.to_meta_dict()},
+            )
+            return False, True
+        if inserted and deduplicator is not None:
+            deduplicator.register_factor(
+                actual_fid or meta["factor_id"],
+                meta["formula_expr"],
+                frequency=meta["frequency"],
+                decision=decision,
+            )
+        return inserted, False
+
+    if commit_lock is not None:
+        with commit_lock:
+            return _commit_critical()
+    return _commit_critical()
+
+
 class FactorMiningRunner:
     """Coordinates 50 stateless concurrent extractor workers + 4 deterministic Hooks."""
 
@@ -86,15 +231,23 @@ class FactorMiningRunner:
         output_dir: Path,
         max_workers: int | None = None,
         prompt_path: Path | None = None,
+        deduplicator: FactorDeduplicator | None = None,
     ) -> None:
         self.store = store
         self.config = config
+        self.store.academic_weight = config.get("scheduler", {}).get("academic_weight", 0.6)
         self.client = client
         self.cache_dir = cache_dir
         self.output_dir = output_dir
         self.max_workers = max_workers or int(config.get("concurrency", {}).get("max_workers", 50))
         self.system_prompt = load_system_prompt(prompt_path)
         self.checker = DSLChecker()
+        if deduplicator is not None:
+            self.deduplicator = deduplicator
+        else:
+            self.deduplicator = FactorDeduplicator(DedupConfig.from_dict(config.get("dedup")))
+            self.deduplicator.load_from_store(self.store)
+        self._dedup_commit_lock = threading.Lock()
         self.pricing = config.get("pricing_rmb_per_1m", {"input_miss": 2.0, "input_hit": 0.2, "output": 3.0})
         self.budget = config.get("budget", {"max_cost_rmb": 20.0, "max_total_tokens": 12_000_000})
         self.syntax_repair_retries = int(config.get("concurrency", {}).get("syntax_repair_retries", 1))
@@ -411,17 +564,20 @@ class FactorMiningRunner:
                 blocked += 1
                 continue
 
-            c_hash = canonical_factor_hash(meta["formula_expr"], meta["frequency"])
-            inserted = self.store.insert_factor(
-                factor_id=meta["factor_id"],
-                canonical_hash=c_hash,
+            inserted, dup_blocked = _persist_factor_with_dedup(
+                store=self.store,
+                deduplicator=self.deduplicator,
+                commit_lock=self._dedup_commit_lock,
                 article_id=article_id,
                 work_id=work_id,
                 meta=meta,
                 ir=ir,
+                cand=cand,
                 evidence_verified=ev.verified,
             )
-            if inserted:
+            if dup_blocked:
+                blocked += 1
+            elif inserted:
                 accepted += 1
 
         self.store.update_article_status(
@@ -437,7 +593,10 @@ class FactorMiningRunner:
         mode: str = "batch",
         notes: str = "",
     ) -> dict[str, Any]:
-        articles = self.store.fetch_pending_articles(limit=limit, include_failed=include_failed, retry_limit=self.retry_limit)
+        articles = self.store.fetch_pending_articles(
+            limit=limit, include_failed=include_failed, retry_limit=self.retry_limit,
+            domestic_ratio=self.config.get("scheduler", {}).get("domestic_ratio", 0.9),
+        )
         run_id = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{mode}_w{self.max_workers}"
         provider_name = "mock" if isinstance(self.client, MockLLMClient) else self.config.get("provider", {}).get("name", "deepseek-api")
         self.store.start_run(run_id, mode, provider_name, self.client.model, self.max_workers, notes=notes)
@@ -558,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: StateStore) -> int:
+    store.academic_weight = config.get("scheduler", {}).get("academic_weight", 0.6)
 
     if args.cmd == "ingest":
         summary: dict[str, Any] = {}
@@ -644,6 +804,8 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
 
     if args.cmd == "commit":
         checker = DSLChecker()
+        deduplicator = FactorDeduplicator(DedupConfig.from_dict(config.get("dedup")))
+        deduplicator.load_from_store(store)
         extracted_dir: Path = args.extracted_dir
         extracted_dir.mkdir(parents=True, exist_ok=True)
         articles_by_id = {a["article_id"]: a for a in store.fetch_pending_articles(limit=10000, include_failed=True)}
@@ -711,12 +873,20 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
                     )
                     blocked += 1
                     continue
-                c_hash = canonical_factor_hash(meta["formula_expr"], meta["frequency"])
-                if store.insert_factor(
-                    factor_id=meta["factor_id"], canonical_hash=c_hash,
-                    article_id=aid, work_id=art["work_id"],
-                    meta=meta, ir=ir, evidence_verified=ev.verified,
-                ):
+                inserted, dup_blocked = _persist_factor_with_dedup(
+                    store=store,
+                    deduplicator=deduplicator,
+                    commit_lock=None,
+                    article_id=aid,
+                    work_id=art["work_id"],
+                    meta=meta,
+                    ir=ir,
+                    cand=cand,
+                    evidence_verified=ev.verified,
+                )
+                if dup_blocked:
+                    blocked += 1
+                elif inserted:
                     accepted += 1
             store.update_article_status(aid, "DONE", sha256=doc.sha256, page_count=doc.page_count)
             committed_docs += 1

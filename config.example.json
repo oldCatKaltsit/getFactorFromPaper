@@ -65,6 +65,9 @@
     "max_chars_per_doc": 14000
   },
   "scheduler": {
+    "domestic_ratio": 0.9,
+    "cn_sources_enabled": true,
+    "academic_weight": 0.6,
     "search_hours": 0.5,
     "search_results": 100,
     "history_pages": 10,
@@ -87,9 +90,32 @@
       "量价因子",
       "金融工程",
       "选股模型",
-      "因子构建"
+      "因子构建",
+      "基本面选股",
+      "指数增强",
+      "中低频策略",
+      "私募量化"
     ],
     "report_downloads": 0,
     "report_index": true
+  },
+  "dedup": {
+    "enabled": true,
+    "enable_l0": true,
+    "enable_l1": true,
+    "enable_l2": false,
+    "enable_l3": false,
+    "include_frequency_in_l0": true,
+    "strip_outer_monotonic_in_l0": true,
+    "fingerprint_dim": 256,
+    "hard_dup_threshold": 0.85,
+    "synthetic_hard_dup_threshold": 0.995,
+    "suspect_threshold": 0.60,
+    "r2_dup_threshold": 0.85,
+    "res_ic_threshold": 0.015,
+    "ret_corr_threshold": 0.80,
+    "top_k_verify": 5,
+    "basis_k_max": 128,
+    "max_factors": 50000
   }
 }
