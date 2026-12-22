@@ -295,10 +295,12 @@ _SCHEDULER_SWITCHES = {
     "sina_reports_enabled": True,
     "eastmoney_api_enabled": True,
     "strict_evidence": False,
+    "pages_auto_push": False,
 }
 _SCHEDULER_LIMITS = {
     "overseas_burst_cap": (0, 50, 2),
     "cn_max_per_site": (1, 30, 8),
+    "pages_push_interval_min": (5, 1440, 30),
 }
 
 
@@ -2209,6 +2211,19 @@ INDEX_HTML = r"""<!doctype html>
         </label>
       </div>
 
+      <div class="form-group" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;">
+          <input id="pages_auto_push" type="checkbox" />
+          <span>🌐 自动同步 GitHub Pages 快照（仅推送脱敏 docs/data/）</span>
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
+          <span>每</span>
+          <input id="pages_push_interval_min" type="number" min="5" max="1440" step="5" value="30" style="width:72px;padding:4px 6px;" />
+          <span>分钟</span>
+        </label>
+        <button type="button" id="btnPushPagesNow" style="padding:4px 10px;font-size:12px;" onclick="pushPagesNow()">🚀 立即推送 Pages</button>
+      </div>
+
       <div class="form-footer">
         <button onclick="saveConfig()">💾 仅保存配置</button>
         <button class="primary" onclick="startRun()">▶ 保存并按上述时长启动</button>
@@ -3479,6 +3494,8 @@ function gatherPayload() {
       ...ratioSettings(),
       report_hour: Number($('report_hour').value),
       continuous_search: !!$('continuous_search').checked,
+      pages_auto_push: !!$('pages_auto_push').checked,
+      pages_push_interval_min: Math.max(5, Math.min(1440, parseInt($('pages_push_interval_min').value, 10) || 30)),
       scout_workers: scoutWorkersConfigured,
     },
     console_defaults: {
@@ -3490,6 +3507,27 @@ function gatherPayload() {
     },
     provider: prov,
   };
+}
+
+async function pushPagesNow() {
+  const btn = $('btnPushPagesNow');
+  if (btn) btn.disabled = true;
+  try {
+    showToast('正在导出脱敏快照并推送 GitHub Pages...', true);
+    const res = await api('/api/control/push-pages', { method: 'POST', body: '{}' });
+    const st = res.sync_status || 'unknown';
+    if (st === 'pushed') {
+      showToast(`已推送 Pages 快照（${res.factors_total ?? 0} 因子 / ${res.articles_total ?? 0} 文献）`, true);
+    } else if (st === 'unchanged') {
+      showToast('快照无变化，跳过重复提交', true);
+    } else {
+      showToast(`Pages 推送未完成 (${st}): ${res.detail || ''}`, false);
+    }
+  } catch (e) {
+    showToast('Pages 推送失败: ' + e.message, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function api(path, opts = {}) {
@@ -3525,6 +3563,8 @@ async function loadConfig() {
   $('report_downloads').value = $('report_downloads').defaultValue;
   $('report_hour').value = cfg.scheduler.report_hour;
   $('continuous_search').checked = !!cfg.scheduler.continuous_search;
+  $('pages_auto_push').checked = !!cfg.scheduler.pages_auto_push;
+  $('pages_push_interval_min').value = cfg.scheduler.pages_push_interval_min ?? 30;
   scoutWorkersConfigured = Number(cfg.scheduler.scout_workers || 5);
   $('btnScoutCnt').textContent = `(${scoutWorkersConfigured})`;
   $('engine').value = cfg.console_defaults.engine;
@@ -4001,6 +4041,24 @@ def make_handler(
                             "tokens": resp.prompt_tokens + resp.completion_tokens,
                         }
                     )
+                    return
+                if path == "/api/control/push-pages":
+                    origin = (self.headers.get("Origin") or "").strip().lower()
+                    if origin and not (
+                        origin.startswith("http://127.0.0.1:")
+                        or origin.startswith("http://localhost:")
+                        or origin in ("http://127.0.0.1", "http://localhost")
+                    ):
+                        self._send_json({"error": "Cross-origin push forbidden"}, HTTPStatus.FORBIDDEN)
+                        return
+                    from .pages_snapshot import publish_pages_snapshot
+
+                    res = publish_pages_snapshot(db_path, PACKAGE_ROOT, push=True)
+                    safe_res = {
+                        k: v for k, v in res.items()
+                        if k not in ("snapshot_path", "csv_path", "nojekyll_path")
+                    }
+                    self._send_json({"ok": res.get("sync_status") in ("pushed", "unchanged"), **safe_res})
                     return
                 if path == "/api/control/export":
                     with StateStore(db_path) as store:

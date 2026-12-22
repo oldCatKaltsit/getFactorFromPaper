@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.pages_snapshot import DEFAULT_REPO_URL, export_pages_snapshot
+from src.pages_snapshot import DEFAULT_REPO_URL, export_pages_snapshot, publish_pages_snapshot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,15 +40,35 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip creating docs/.nojekyll",
     )
+    parser.add_argument(
+        "--push",
+        action="store_true",
+        default=False,
+        help="Commit only docs/data/ snapshot files and push to remote",
+    )
+    parser.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
+    parser.add_argument("--branch", default="main", help="Git branch to push (default: main)")
     args = parser.parse_args(argv)
 
-    result = export_pages_snapshot(
-        args.db,
-        args.out_dir,
-        repo_url=args.repo_url,
-        write_nojekyll=not args.no_nojekyll,
-    )
+    if args.push:
+        result = publish_pages_snapshot(
+            args.db,
+            ROOT,
+            push=True,
+            branch=args.branch,
+            remote=args.remote,
+            repo_url=args.repo_url,
+        )
+    else:
+        result = export_pages_snapshot(
+            args.db,
+            args.out_dir,
+            repo_url=args.repo_url,
+            write_nojekyll=not args.no_nojekyll,
+        )
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.push and result.get("sync_status") in ("git_error", "commit_failed", "push_failed"):
+        return 1
     return 0
 
 

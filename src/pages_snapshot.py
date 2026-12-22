@@ -17,7 +17,11 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
+import subprocess
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +30,7 @@ from urllib.parse import unquote, urlparse
 from src.source_policy import classify_article_source
 
 DEFAULT_REPO_URL = "https://github.com/oldCatKaltsit/getFactorFromPaper"
+PAGES_SYNC_PATHS = ("docs/data/snapshot.json", "docs/data/factors_meta.csv", "docs/.nojekyll")
 VALID_COLORS = ("green", "yellow", "red")
 VALID_REGIONS = ("cn", "overseas")
 
@@ -64,6 +69,10 @@ CSV_EXTRA_HEADERS = [
 ]
 
 _RE_SK_TOKEN = re.compile(r"(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}\b")
+_RE_GH_TOKEN = re.compile(
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+)
+_RE_URL_USERINFO = re.compile(r"(https?://)([^/\s@:]+:[^/\s@]+@)", re.I)
 _RE_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{12,}")
 _RE_SECRET_KV = re.compile(
     r'(?i)"?\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|auth[_-]?token|base_url)\b"?\s*[:=]\s*"?[^\s,\'";}\]]+"?'
@@ -82,6 +91,7 @@ _RE_PURE_NUM = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 _LEAK_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("api_key_sk_token", re.compile(r"(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}")),
+    ("github_pat_token", _RE_GH_TOKEN),
     ("bearer_token", re.compile(r"(?i)Bearer\s+[A-Za-z0-9._-]{16,}")),
     ("company_internal_ip", re.compile(r"\b49\.235\.\d{1,3}\.\d{1,3}\b")),
     (
@@ -114,6 +124,8 @@ def sanitize_public_text(value: Any) -> str:
     if not text:
         return ""
     text = _RE_SK_TOKEN.sub("[REDACTED]", text)
+    text = _RE_GH_TOKEN.sub("[REDACTED]", text)
+    text = _RE_URL_USERINFO.sub(r"\1[REDACTED]@", text)
     text = _RE_BEARER.sub("Bearer [REDACTED]", text)
     text = _RE_SECRET_KV.sub("[REDACTED_SECRET]", text)
     text = _RE_INTERNAL_URL.sub("[INTERNAL_ENDPOINT]", text)
@@ -797,3 +809,232 @@ def export_pages_snapshot(
         "factor_colors": snapshot["factor_colors"],
         "leak_check": "PASS",
     }
+
+
+def _local_proxy_available(
+    host: str = "127.0.0.1", port: int = 7897, timeout: float = 0.25
+) -> bool:
+    """Return True if a local TCP proxy endpoint accepts connections."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _run_git(
+    repo_root: Path, args: list[str], *, timeout_sec: int = 45
+) -> subprocess.CompletedProcess[str]:
+    """Run a git command inside repo_root, capturing decoded output."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_sec,
+    )
+
+
+_RE_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+@contextmanager
+def _pages_sync_lock(repo_root: Path, stale_sec: float = 180.0):
+    """Cross-process atomic lockfile to serialize git commit/push across miner and web UI."""
+    lock_path = repo_root / "runs" / ".pages_sync.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    acquired = False
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}:{time.time():.0f}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > stale_sec:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            break
+        except OSError:
+            break
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _valid_git_ref(name: str) -> bool:
+    return bool(name and _RE_SAFE_REF.match(name) and ".." not in name and not name.startswith("-"))
+
+
+def publish_pages_snapshot(
+    db_path: Path,
+    repo_root: Path,
+    *,
+    push: bool = True,
+    branch: str = "main",
+    remote: str = "origin",
+    timeout_sec: int = 45,
+    repo_url: str = DEFAULT_REPO_URL,
+) -> dict[str, Any]:
+    """Export sanitized Pages snapshot and safely commit/push ONLY docs/data/ paths."""
+    if push and (not _valid_git_ref(remote) or not _valid_git_ref(branch)):
+        return {
+            "sync_status": "invalid_ref",
+            "pushed": False,
+            "detail": "remote or branch name is not allowed",
+            "leak_check": "SKIPPED",
+        }
+
+    with _pages_sync_lock(repo_root) as acquired:
+        if push and not acquired:
+            return {
+                "sync_status": "busy",
+                "pushed": False,
+                "detail": "another Pages sync is already running",
+                "leak_check": "SKIPPED",
+            }
+
+        export_res = export_pages_snapshot(
+            db_path,
+            repo_root / "docs" / "data",
+            repo_url=repo_url,
+            write_nojekyll=True,
+        )
+        if not push:
+            return {**export_res, "sync_status": "exported_only", "pushed": False, "detail": ""}
+
+        try:
+            # Guard 1: Verify HEAD is actually on the target branch (never commit to wrong branch)
+            head = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout_sec=10)
+            if head.returncode != 0:
+                return {
+                    **export_res,
+                    "sync_status": "git_error",
+                    "pushed": False,
+                    "detail": sanitize_public_text(head.stderr or head.stdout),
+                }
+            cur_branch = head.stdout.strip()
+            if cur_branch != branch:
+                return {
+                    **export_res,
+                    "sync_status": "wrong_branch",
+                    "pushed": False,
+                    "detail": f"current branch '{sanitize_public_text(cur_branch)}' != '{branch}'",
+                }
+
+            # Guard 2: Refuse auto-push if local branch has unpushed commits outside PAGES_SYNC_PATHS
+            ahead = _run_git(
+                repo_root,
+                ["diff", "--name-only", f"{remote}/{branch}..HEAD"],
+                timeout_sec=15,
+            )
+            if ahead.returncode == 0:
+                non_pages = [
+                    p.strip()
+                    for p in ahead.stdout.splitlines()
+                    if p.strip() and p.strip() not in PAGES_SYNC_PATHS
+                ]
+                if non_pages:
+                    return {
+                        **export_res,
+                        "sync_status": "unpushed_other_commits",
+                        "pushed": False,
+                        "detail": "local branch has unpushed non-snapshot commits; exported locally without pushing",
+                    }
+
+            st = _run_git(
+                repo_root,
+                ["status", "--porcelain", "-uall", "--", *PAGES_SYNC_PATHS],
+                timeout_sec=15,
+            )
+            if st.returncode != 0:
+                return {
+                    **export_res,
+                    "sync_status": "git_error",
+                    "pushed": False,
+                    "detail": sanitize_public_text(st.stderr or st.stdout),
+                }
+            if not st.stdout.strip():
+                return {
+                    **export_res,
+                    "sync_status": "unchanged",
+                    "pushed": False,
+                    "detail": "no snapshot diff",
+                }
+
+            allowed = set(PAGES_SYNC_PATHS)
+            untracked = [
+                line[3:].strip().strip('"')
+                for line in st.stdout.splitlines()
+                if line.startswith("?? ") and line[3:].strip().strip('"') in allowed
+            ]
+            if untracked:
+                ad = _run_git(repo_root, ["add", "--", *untracked], timeout_sec=15)
+                if ad.returncode != 0:
+                    return {
+                        **export_res,
+                        "sync_status": "git_error",
+                        "pushed": False,
+                        "detail": sanitize_public_text(ad.stderr or ad.stdout),
+                    }
+
+            msg = (
+                f"Auto-update Pages snapshot ({export_res['factors_total']} factors, "
+                f"{export_res['articles_total']} articles)"
+            )
+            cm = _run_git(
+                repo_root,
+                ["commit", "--only", "-m", msg, "--", *PAGES_SYNC_PATHS],
+                timeout_sec=20,
+            )
+            if cm.returncode != 0:
+                return {
+                    **export_res,
+                    "sync_status": "commit_failed",
+                    "pushed": False,
+                    "detail": sanitize_public_text(cm.stderr or cm.stdout),
+                }
+
+            ps = _run_git(repo_root, ["push", remote, branch], timeout_sec=timeout_sec)
+            if ps.returncode != 0 and _local_proxy_available("127.0.0.1", 7897):
+                ps = _run_git(
+                    repo_root,
+                    [
+                        "-c",
+                        "http.proxy=http://127.0.0.1:7897",
+                        "-c",
+                        "https.proxy=http://127.0.0.1:7897",
+                        "push",
+                        remote,
+                        branch,
+                    ],
+                    timeout_sec=timeout_sec,
+                )
+            if ps.returncode != 0:
+                return {
+                    **export_res,
+                    "sync_status": "push_failed",
+                    "pushed": False,
+                    "detail": sanitize_public_text(ps.stderr or ps.stdout),
+                }
+            return {**export_res, "sync_status": "pushed", "pushed": True, "detail": "ok"}
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {
+                **export_res,
+                "sync_status": "push_failed",
+                "pushed": False,
+                "detail": sanitize_public_text(str(exc)),
+            }

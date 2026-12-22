@@ -1,82 +1,148 @@
 # getFactorFromPaper
 
-从公开论文和授权研报提取量化因子候选。Python 负责采集、去重、解析、规则校验、状态与报告，DSH 或兼容 API 负责提取。候选结果仍需核对原文和回测。
+> **在线可视化看板（GitHub Pages 只读快照）**：<https://oldcatkaltsit.github.io/getFactorFromPaper/>
 
-## Windows 快速开始
+从公开论文、券商研报与授权研报中提取量化因子候选，并完成证据核验、质量分级与标准化导出。候选因子仍需人工核对原文与回测表现；本项目聚焦候选挖掘与证据门禁，不承诺回测收益。
 
-在仓库根目录打开 PowerShell。使用已安装依赖的 Python 3.10+。首次安装运行 `python -m pip install -r requirements.txt`。如果用了虚拟环境，请在下列脚本命令末尾添加 `-Python .\.venv\Scripts\python.exe`。
+## 1. 项目简介 & 在线可视化看板
 
-```powershell
-# 离线测试，不调用模型，模拟结果单独写入 runs/simulation
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 check
+### 架构核心：常量自动化、变量智能化
 
-# 可选，真实联网采集一轮，不调用模型。文献进入后续正式提取的队列
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 collect
+- **常量自动化（0 Token）**：文献采集、PDF/HTML 解析切片、L0/L1 因子去重、DSL AST 静态校验、原文证据门禁、脱敏快照导出与 GitHub Pages 同步，全部由确定性 Python 脚本完成。
+- **变量智能化**：仅“从原文高价值片段提取因子公式与元数据”调用大模型；模型输出仍需经过确定性校验与证据门禁。
 
-# 已登录 DSH 的用户先试一篇。此命令会消耗 DSH 额度
-python -m src.runner run --daemon --dsh --offline --limit 1 --max-cycles 1
-```
+### 典型数据流
 
-最后一条仅处理已有队列和本地投递。没有新文献时会空跑。检查 `runs/status.json` 的 sources.batch、queue 和 errors，确认真实调用成功后选择下面一种方式。
+1. **采集**：Scout 从多来源获取文献，写入本地队列与原始文件；
+2. **解析切片**：解析 PDF/HTML，定位高价值页面与片段；
+3. **模型提取**：Reader 调用 OpenAI 兼容模型，提取因子公式与元数据；
+4. **确定性门禁**：执行原文证据核验、DSL AST 校验、L0/L1 去重与三色分级；
+5. **落库导出**：结果写入 `runs/state.sqlite` 与 `runs/outputs/`，并按需生成脱敏 Pages 快照。
 
-### 方式一，Windows 计划任务
+### 在线看板边界
 
-保持电脑开机联网、用户登录，关闭自动睡眠。注册后首次约一分钟触发，之后每十分钟检查一次，登录后也会触发。每轮最多 15 篇，运行中不会并发启动第二份。异常结束可重试，单轮上限两小时。注销后停止，重新登录恢复。若需要无人登录也运行，应另行部署到常开主机。
+- 在线看板为 **GitHub Pages 纯静态只读快照**，数据源为脱敏后的 `docs/data/snapshot.json` 与 `docs/data/factors_meta.csv`。
+- 页面不包含 API Key、内网地址或后台执行能力；所有采集与模型调用均在本机或内部服务完成。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 install -Engine DSH -EnablePaid
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 status
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 stop
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 resume -EnablePaid
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 uninstall
-```
+## 2. 当前主力运行方式：Windows 一键启动本地 50 并发双引擎控制台（推荐）
 
-stop 写入 runs/STOP，已发出的请求可能继续。resume 只清除暂停标记。uninstall 注销 getFactorFromPaper-24h 并保持暂停。任务状态也可在 taskschd.msc 中查看。
+### 2.1 环境与启动
 
-### 方式二，前台常驻
+前置要求：Python 3.10+，在仓库根目录执行：
 
 ```powershell
-python -m src.runner run --daemon --dsh --interval 600 --limit 15
+python -m pip install -r requirements.txt
 ```
 
-同一目录只运行一个调度器。不要同时运行旧的单批命令。前台模式需保持终端打开。执行 stop 后等待当前工作完成。异常中断时未完成文献会重试，发生在模型返回与入库之间的中断可能产生重复费用。
+启动与停止：
 
-## 模型、预算与数据
+```powershell
+# 双击根目录 start_console.bat，或命令行启动
+python scripts/launcher.py
+# 浏览器自动打开 http://127.0.0.1:8765/
 
-- DSH 入口要求 dsh --profile headless --help 可用，账号有额度。每次从 stdin 提交一个任务，默认单并发，最多 2。通过独立的只读配置禁用命令、文件、网页及子代理等工具。不会把论文当成脚本执行。DSH 可能在本机留存会话。
-- API 模式省略 --dsh，计划任务用 -Engine API。需要 DEEPSEEK_API_KEY，计划任务需要持久化到 Windows 用户环境并重新登录。默认 5 并发，最多 50。核对 config.json 的模型与价格。不要提交真实配置。
-- 两种模式均会发送原文片段。只投递可发送给对应模型的文件。DSH 用量取自本次独立会话的 usage，费用按配置单价折算。API 模式按接口回传用量估算。建议同步设置提供方的硬限额。
-- 无 config.json 时使用 config.example.json。老配置会继承示例中的 scheduler 默认项，按需复制该节覆盖。默认累计 ¥20、1200 万 tokens，按数据库历史累计；每日 ¥5、300 万 tokens，按电脑本地日期更新。调度器在发出模型请求前预留额度。daily_pause 次日重试，budget_pause 需要核对用量和上限。不要通过删除数据库重置用量。
+# 双击根目录 stop_console.bat，或命令行优雅停止
+python scripts/launcher.py stop
+```
 
-## 采集范围
+控制台默认仅绑定本机 `127.0.0.1`，不对外暴露；如需更换端口，可在启动时传入 `--port`。
 
-| 来源 | 处理逻辑 |
-|---|---|
-| arXiv | 每两小时查最新 50 条，再轮换关键词查 50 条历史记录，默认每个关键词最多翻 10 页。抓取 PDF 失败可退回摘要。限流延后重试。 |
-| Crossref | 每轮按关键词检索 20 条带摘要的期刊记录，按主题初筛并按 DOI 去重。 |
-| Google Scholar | 将引用导出的简单 BibTeX 放入 inbox/scholar/。每轮最多核对 10 条，优先 DOI，无 DOI 时要求唯一标题匹配。无可用摘要时手动投递授权 PDF。 |
-| [manymore13/report](https://github.com/manymore13/report) | 筛选 eastmoney/week.md，写入 runs/downloads/eastmoney/candidates.csv。默认只列线索。经确认有权下载和处理后，设置 scheduler.report_downloads 为每轮允许下载的严格匹配 PDF 数。只接受 pdf.dfcfw.com 指定格式的 HTTPS 链接。 |
-| 本地研报 | 将完整文件放入 inbox/fxbaogao、hibor、eastmoney、yanbaocool、robo、wind、ths、bloomberg、cninfo、other 等子目录。支持 PDF、HTML、MD、TXT，按来源标记并按内容去重。不会代登录这些平台。 |
-| 历史目录 | scheduler.catalog 默认 false。打开后读取仓库同级 factor-flow-benchmark/datasets/literature_catalog.json，缺少 PDF 时使用摘录卡片。仅使用可信目录，存在同级 factor-flow-benchmark/flow.py 时会加载其中的证据匹配代码。 |
+### 2.2 运行位置与双引擎架构
 
-达到 200 篇待处理积压时暂停大批搜索。失败文章初次尝试后最多再试 3 次，无可用文本且未识别出图片文字时标记 OCR_NEEDED。不同来源的同篇文章不保证语义去重。仅有摘要、线索或摘录的结果不能作为全文复现证据。
+- **默认运行在本地电脑控制台**：纯 Python + SQLite，无重型外部依赖；后续可直接迁移至公司常开服务器，实现 7×24 运行。
+- **50 并发双引擎**：采集线程（Scout，可调 1–20 路）与阅读线程（Reader，占用剩余并发）完全解耦并持续并行运行，采集与因子提取互不阻塞。
+- **单调度器**：同一仓库目录只运行一个调度器；避免重复启动控制台或并行运行旧版单批命令。
+- **模型接入**：支持任意 OpenAI 兼容接口，例如公司内网部署的 DeepSeek / `company-auto`，或官方 DeepSeek API。内置 **512k 上下文防 OOM 守卫**、**180s 超时快切紧凑模式（输出上限 4096）**，且绝不自动切换到未授权的外部接口。
 
-## 监控与产出
+### 2.3 控制台能力
 
-- **本地交互式 Web 控制台（推荐）**：运行 `powershell -ExecutionPolicy Bypass -File .\scripts\console.ps1`（或 `python -B -m src.web_ui --open`），浏览器自动打开 `http://127.0.0.1:8765/`。支持可视化调整每日/累计费用与 Token 上限、连续运行时长（如 2 小时自动收尾）、并发数、搜索翻页周期，一键启动/优雅暂停、清除搜索冷却、导出 CSV/周报并实时查看进度条与日志（仅绑定本机，不暴露任何 API Key）。
-- 打开 runs/dashboard.html 查看静态状态快照、更新时间、文献与证据数量、各来源异常。每分钟刷新，页面可访问不表示进程仍在运行。
-- runs/status.json、schedule.json、cycles-YYYY-MM.jsonl 分别是最近状态、增量游标和每轮记录。degraded 时检查 errors 中失败的来源或积压记录，其他来源仍可工作。
-- runs/state.sqlite 保存队列、因子和调用日志。runs/outputs/ 下有 factors_meta.csv、factors_ir.jsonl、blocked_records.jsonl、operator_gaps.jsonl。
-- 每天本地 18 时以后首次完成调度时写入 runs/daily-YYYY-MM-DD.md，当天后续更新。执行 `python -m src.runner export --with-report` 输出额外用量与周报草稿。
-- [DSH Skill](skill/quant-factor-miner/SKILL.md) 可用 scripts/install_dsh_skill.ps1 安装，覆盖同名文件前先备份。独立安装缺少外部基准数据时会跳过对应的回归测试。
+- 在线配置 API Key，仅保存到本地且被 `.gitignore` 忽略的 `config.json`；
+- 调节每日 / 累计费用与 Token 上限，支持 `0 = 无上限` 及一键解限；
+- 实时查看 tok/s、Agent 活动轨迹、国内 / 海外配比、绿黄红因子库与算子缺口；
+- 一键启动、优雅暂停、重置搜索冷却、导出 CSV / 报告，并查看实时日志与队列状态。
 
-## 图片公式与用量核对
+### 2.4 主要状态与产物
 
-在项目根目录运行一次 `powershell -ExecutionPolicy Bypass -File .\scripts\install_ocr.ps1`，下载并校验 [Tesseract 英文识别数据](https://github.com/tesseract-ocr/tessdata_best/blob/main/eng.traineddata)。默认使用本地 runs/tessdata，环境变量 TESSDATA_PREFIX 可指定已有目录。未安装时只读原生文字。识别在本机执行，送给模型的节选会包含识别文本。
+- `runs/state.sqlite`：文献队列、因子记录、去重与调用日志；
+- `runs/status.json`、`runs/dashboard.html`：最新运行状态与静态状态页；
+- `runs/outputs/`：`factors_meta.csv`、`factors_ir.jsonl`、`blocked_records.jsonl`、`operator_gaps.jsonl` 等标准化产物；
+- 需要额外用量与周报草稿时，可执行 `python -m src.runner export --with-report`；
+- `src/web_ui.py`：本地控制台与 API；`src/scheduler.py` / `src/runner.py`：双引擎调度、采集与提取主流程；
+- `src/pages_snapshot.py`：脱敏快照导出、泄漏检查与 Git 推送；`scripts/`：启动、DSH Skill 与 OCR 脚本。
 
-- PDF 前 60 页最多识别 12 幅较大图片或缺少文字的页面。英文 OCR 对公式符号、上下标、中文及矢量图有局限。已有纯文本缓存仍可补充识别，已完成的文献不会自动重跑。
-- 原生文字与 OCR 转写分开存储。对照原文页码检查输出目录 blocked_records.jsonl 的 E_OCR_REVIEW，重点核对运算符和小数。涉及图片的候选需人工复核。扫描页没有识别出文字时保留 OCR_NEEDED。
-- 使用已登录 DSH 的同一 Windows 用户运行。计划任务要求该用户已登录。headless 通过本地凭据服务登录，不保存密钥到项目。只读模式下 17 项工具保持禁用。
-- Python 3.14 及以上使用标准库 zstd，旧版 Python 需按 requirements.txt 安装 zstandard。支持 DSH v4 压缩会话。每次调用在唯一临时目录下执行，按目录定位对应会话，只累计 assistant/message 顶层 usage，忽略重复流事件。
-- telemetry.usage_source 中 dsh_session 为实测，legacy_estimate 为旧版本字节估算，unavailable 表示无可信用量（数值栏占位为 0，实际消耗未知）。累计预算保留历史记录，发起请求前仍会预留预算。费用按配置估算。DSH 内部推理长度可能超过预留，请另设服务端限额。
-- runs/status.json 出现 dsh_pause 时，missing_credential 需在同一账户重新登录，usage_unavailable 需核对会话保存路径、格式和用量。两者都会创建 runs/STOP。已发出的并发调用可能完成。排查完经确认再执行 `.\scripts\miner.ps1 resume -EnablePaid`。此命令会允许已安装的计划任务在下次触发时继续。
+## 3. GitHub Pages 在线看板自动同步机制
+
+### 3.1 自动刷新（常量脚本，0 Token）
+
+在本地 Web 控制台勾选「自动同步 GitHub Pages 快照」后，默认每 **30 分钟**检查一次，仅当**因子数**或**已读文献数**发生变化时触发。后台自动执行：
+
+1. 只读读取 `runs/state.sqlite`，脱敏导出 `docs/data/snapshot.json` 与 `docs/data/factors_meta.csv`；
+2. 写入前强制执行 fail-closed 防泄漏扫描，拦截 API Key、Bearer Token、内网 / 私网 IP、本地文件路径以及 CSV 公式注入；
+3. 通过 `git commit --only -- docs/data/...` **仅提交脱敏快照文件**并推送至 `origin/main`；推送异常仅记录日志，绝不中断挖掘主流程。
+
+### 3.2 手动触发
+
+在控制台点击「立即推送一次 Pages」，或在命令行运行：
+
+```powershell
+# 仅导出本地检查，不提交、不推送
+python scripts/export_pages_snapshot.py
+
+# 导出并推送脱敏快照到 origin/main
+python scripts/export_pages_snapshot.py --push
+```
+
+### 3.3 同步边界
+
+- 自动同步由本地调度器执行；`config.json` 与 `.env*` 的内容不会进入快照；
+- 因子数与已读文献数均无变化时，跳过提交与推送；
+- 推送失败只记录日志，不回滚本地导出，也不影响采集与提取主流程；
+- 自动同步检查间隔可在控制台调整为 5–1440 分钟，默认 30 分钟。
+
+## 4. 国内中低频采集策略、质量分级与去重门禁
+
+### 4.1 国内优先与 6 级来源权重
+
+| 层级 | 来源类型 | 典型渠道 / 说明 |
+|---|---|---|
+| 1 | 私募研报 | 私募排排网、华年私募等 |
+| 2 | 国内金工实务 | 好买基金等 |
+| 3 | 券商金工研报 | 东方财富、新浪等 |
+| 4 | 国内高校 OA 全文 PDF | OpenAlex 等开放获取检索 |
+| 5 | 中国 / A 股主题 arXiv | 中国、A 股相关预印本 |
+| 6 | 海外公开文献 | 国际期刊、arXiv 等公开来源 |
+
+前台支持按 **9:1**（或自定义比例）动态控制国内 / 海外采集配比。
+
+### 4.2 三色质量分级与双核验严格模式
+
+系统自动按 **DSL 通过、原文引文 + 数值核验、中低频适配与团队影响分** 标注 **绿 / 黄 / 红** 三色质量等级，并支持在本地控制台人工覆写。严格模式下，缺证据、数值不一致或 DSL 不通过的候选不会被当作可复现因子放行。
+
+### 4.3 L0/L1 因子去重 + 算子缺口闭环
+
+- **L0**：基于规范化 DSL AST 哈希去重，识别结构等价的公式；
+- **L1**：基于数值指纹去重，识别不同写法但数值等价的因子；
+- 论文中出现但算子库尚未收录的算子，自动沉淀至 `operator_gaps.jsonl`，形成算子缺口闭环。
+
+## 5. 兼容模式（可选）
+
+- **纯净 DSH 无头引擎**：支持 `-Engine DSH`，受限于单机 2 并发，可用于纯净 Agent 复现演示；无独立 API Key 时使用当前 Windows 用户的 DSH 登录凭据。
+- **Windows 计划任务**：可通过 `scripts/miner.ps1` 注册、查看、停止、恢复与卸载无人值守任务，例如：
+
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 install -Engine DSH -EnablePaid
+  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 status
+  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 stop
+  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 resume -EnablePaid
+  powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\miner.ps1 uninstall
+  ```
+
+- **DSH Skill 安装**：运行 `scripts/install_dsh_skill.ps1`，覆盖同名文件前会先备份。
+- **可选图片 OCR**：运行 `scripts/install_ocr.ps1` 安装 Tesseract 英文识别数据；未安装时仅读取 PDF 原生文字，OCR 结果仍需人工复核。
+
+## 6. 安全与仓库边界
+
+- `config.json`、`.env*`、`runs/`、`inbox/` 均已在 `.gitignore` 中，绝不提交真实密钥、内网 IP 或内部原始文件。
+- GitHub Pages 只接收经过脱敏和 fail-closed 扫描的 `docs/data/` 快照；`config.json` 不会被导出脚本读取。
+- 真实 API Key 仅保留在本地 `config.json`；公开页面与仓库中不出现密钥、Bearer Token 或内网地址。
+- 发布前请确认 `docs/data/` 仅包含脱敏快照，不要提交 `runs/`、`inbox/` 中的原始文献或内部运行数据。

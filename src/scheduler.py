@@ -169,6 +169,9 @@ class Scheduler:
         self._cooldowns = {}
         self._effective_scouts = 1
         self.overseas_gate: dict = {"allow_overseas": True, "allowed_overseas": 2, "today_cn": 0, "today_overseas": 0, "reason": ""}
+        self._last_pages_push = 0.0
+        self._last_pages_sig: tuple[int, int] | None = None
+        self._pages_push_thread: threading.Thread | None = None
         self._apply_worker_split()
 
     def _apply_worker_split(self):
@@ -200,6 +203,7 @@ class Scheduler:
             'academic_weight', 'cn_academic_enabled', 'sina_reports_enabled',
             'cn_academic_require_pdf', 'cn_arxiv_enabled',
             'eastmoney_api_enabled', 'strict_evidence', 'overseas_burst_cap', 'cn_max_per_site',
+            'pages_auto_push', 'pages_push_interval_min',
         ):
             if key in sched and (limits is not None or key not in ('daily_rmb', 'daily_tokens')):
                 self.settings[key] = sched[key]
@@ -237,6 +241,62 @@ class Scheduler:
                     if not runner.stop_file.exists():
                         runner._stop_event.clear()
         self._apply_worker_split()
+
+    def _maybe_sync_pages(self, *, force: bool = False, timeout_sec: int = 45) -> bool:
+        try:
+            raw_flag = self.settings.get('pages_auto_push', False)
+            enabled = (
+                raw_flag.strip().lower() in ('1', 'true', 'yes', 'on')
+                if isinstance(raw_flag, str)
+                else bool(raw_flag)
+            )
+            if not enabled or self.offline:
+                return False
+            if self._pages_push_thread is not None and self._pages_push_thread.is_alive():
+                return False
+            try:
+                interval_min = max(5, min(1440, int(self.settings.get('pages_push_interval_min', 30) or 30)))
+            except (TypeError, ValueError):
+                interval_min = 30
+            now = time.monotonic()
+            if not force and self._last_pages_push > 0 and (now - self._last_pages_push) < interval_min * 60:
+                return False
+            with self.store.transaction() as db:
+                fac_cnt = int(db.execute("SELECT COUNT(*) FROM factors").fetchone()[0])
+                done_cnt = int(db.execute("SELECT COUNT(*) FROM articles WHERE status='DONE'").fetchone()[0])
+            sig = (fac_cnt, done_cnt)
+            if self._last_pages_sig == sig:
+                self._last_pages_push = now
+                return False
+            self._last_pages_push = now
+        except Exception as exc:
+            with suppress(OSError):
+                print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 预检异常（不影响挖掘）: {type(exc).__name__}", flush=True)
+            return False
+
+        def _run_sync():
+            try:
+                from .pages_snapshot import publish_pages_snapshot, sanitize_public_text
+                res = publish_pages_snapshot(self.store.db_path, PACKAGE_ROOT, push=True, timeout_sec=timeout_sec)
+                status = res.get("sync_status")
+                if status in ("pushed", "unchanged"):
+                    self._last_pages_sig = sig
+                with suppress(OSError):
+                    if status == "pushed":
+                        print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 已自动推送脱敏快照（{res.get('factors_total', 0)} 因子 / {res.get('articles_total', 0)} 文献）", flush=True)
+                    elif status not in ("pushed", "unchanged"):
+                        detail = sanitize_public_text(str(res.get('detail', '')))[:120]
+                        print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 推送未完成（不影响挖掘）: {status} {detail}", flush=True)
+            except Exception as exc:
+                with suppress(OSError):
+                    from .pages_snapshot import sanitize_public_text
+                    msg = sanitize_public_text(f"{type(exc).__name__}: {exc}")[:120]
+                    print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 异常（不影响挖掘）: {msg}", flush=True)
+
+        t = threading.Thread(target=_run_sync, name='pages-sync', daemon=True)
+        self._pages_push_thread = t
+        t.start()
+        return True
 
     def status(self, phase, **extra):
         now = datetime.now().astimezone()
@@ -788,6 +848,7 @@ class Scheduler:
                 if flush_due:
                     export()
                     snapshot = publish('idle')
+                    self._maybe_sync_pages()
                     queue = snapshot['queue']
                     ready = queue.get('READY', 0) + queue.get('PENDING', 0)
                     with suppress(OSError):
@@ -865,6 +926,9 @@ class Scheduler:
             stats['total_tokens'], stats['total_cost_rmb'] = self.store.get_total_spend(run_id)
             self.store.finish_run(run_id, stats)
             export()
+            self._maybe_sync_pages(force=True, timeout_sec=18)
+            if self._pages_push_thread and self._pages_push_thread.is_alive():
+                self._pages_push_thread.join(timeout=25.0)
             self.state['pending_export'] = False
             write(self.cursor, self.state)
         if reason in ('missing_credential', 'usage_unavailable'):
@@ -913,6 +977,9 @@ class Scheduler:
         if self.result.get('batch') and self.store.article_status_counts().get('FAILED'):
             self.errors['queue'] = 'Failed articles present; inspect runs/state.sqlite'
         daily(self.store, self.folder, cfg['report_hour'], datetime.now())
+        self._maybe_sync_pages(force=True, timeout_sec=18)
+        if self._pages_push_thread and self._pages_push_thread.is_alive():
+            self._pages_push_thread.join(timeout=25.0)
         phase = 'degraded' if self.errors else 'idle'
         if reason:
             phase = 'daily_pause' if reason.startswith('daily') else 'budget_pause'

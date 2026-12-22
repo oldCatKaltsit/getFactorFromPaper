@@ -108,7 +108,9 @@
       "私募量化"
     ],
     "report_downloads": 0,
-    "report_index": true
+    "report_index": true,
+    "pages_auto_push": false,
+    "pages_push_interval_min": 30
   },
   "dedup": {
     "enabled": true,

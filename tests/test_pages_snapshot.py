@@ -196,5 +196,121 @@ class TestExportPagesSnapshot(unittest.TestCase):
         self.assertIn("[LOCAL_PATH]", snapshot["category_counts"])
 
 
+class TestPublishPagesSnapshotAndSettings(unittest.TestCase):
+    def test_publish_commits_only_docs_data_and_falls_back_to_proxy(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+        from src.pages_snapshot import PAGES_SYNC_PATHS, publish_pages_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "runs" / "state.sqlite"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            with StateStore(db_path) as store:
+                store.upsert_article(
+                    article_id="a1", work_id="W1", source_kind="cn_industry",
+                    title="A股量价因子", url="https://arxiv.org/abs/2501.00001",
+                    status="DONE", region="cn", source_type="industry_quant", priority_weight=3.8,
+                )
+
+            calls: list[list[str]] = []
+
+            def fake_git(_repo, args, timeout_sec=45):
+                calls.append(list(args))
+                if args[:2] == ["rev-parse", "--abbrev-ref"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="main\n", stderr="")
+                if args[:2] == ["diff", "--name-only"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                if args[:2] == ["status", "--porcelain"]:
+                    return subprocess.CompletedProcess(args, 0, stdout=" M docs/data/snapshot.json\n", stderr="")
+                if args[:2] == ["commit", "--only"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="[main abc1234] ok\n", stderr="")
+                if args[:1] == ["push"]:
+                    return subprocess.CompletedProcess(args, 128, stdout="", stderr="connect failed")
+                if "-c" in args and "push" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="ok\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch("src.pages_snapshot._run_git", side_effect=fake_git), \
+                 patch("src.pages_snapshot._local_proxy_available", return_value=True):
+                res = publish_pages_snapshot(db_path, root, push=True)
+
+            self.assertEqual(res["sync_status"], "pushed")
+            self.assertTrue(res["pushed"])
+            commit_cmd = [c for c in calls if c[:2] == ["commit", "--only"]][0]
+            self.assertEqual(tuple(commit_cmd[-len(PAGES_SYNC_PATHS):]), PAGES_SYNC_PATHS)
+            self.assertTrue(any("-c" in c and "push" in c for c in calls))
+
+    def test_publish_refuses_wrong_branch_or_unpushed_other_commits(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+        from src.pages_snapshot import publish_pages_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "state.sqlite"
+            StateStore(db_path).close()
+
+            def wrong_branch_git(_repo, args, timeout_sec=45):
+                if args[:2] == ["rev-parse", "--abbrev-ref"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="feature-wip\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch("src.pages_snapshot._run_git", side_effect=wrong_branch_git):
+                res = publish_pages_snapshot(db_path, root, push=True)
+            self.assertEqual(res["sync_status"], "wrong_branch")
+
+            def unpushed_wip_git(_repo, args, timeout_sec=45):
+                if args[:2] == ["rev-parse", "--abbrev-ref"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="main\n", stderr="")
+                if args[:2] == ["diff", "--name-only"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="src/wip_secret.py\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch("src.pages_snapshot._run_git", side_effect=unpushed_wip_git):
+                res2 = publish_pages_snapshot(db_path, root, push=True)
+            self.assertEqual(res2["sync_status"], "unpushed_other_commits")
+
+            res3 = publish_pages_snapshot(db_path, root, push=True, branch="+main")
+            self.assertEqual(res3["sync_status"], "invalid_ref")
+
+    def test_publish_skips_commit_when_unchanged(self) -> None:
+        from unittest.mock import patch
+        import subprocess
+        from src.pages_snapshot import publish_pages_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "state.sqlite"
+            StateStore(db_path).close()
+            calls: list[list[str]] = []
+
+            def fake_git(_repo, args, timeout_sec=45):
+                calls.append(list(args))
+                if args[:2] == ["rev-parse", "--abbrev-ref"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="main\n", stderr="")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch("src.pages_snapshot._run_git", side_effect=fake_git):
+                res = publish_pages_snapshot(db_path, root, push=True)
+            self.assertEqual(res["sync_status"], "unchanged")
+            self.assertFalse(any(c[:1] == ["commit"] for c in calls))
+
+    def test_web_ui_saves_pages_auto_push_settings(self) -> None:
+        from src import PACKAGE_ROOT
+        from src.web_ui import save_safe_settings
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            example = PACKAGE_ROOT / "config.example.json"
+            saved = save_safe_settings(cfg_path, example, {
+                "scheduler": {"pages_auto_push": True, "pages_push_interval_min": 45},
+            })
+            self.assertTrue(saved["scheduler"]["pages_auto_push"])
+            self.assertEqual(saved["scheduler"]["pages_push_interval_min"], 45)
+            with self.assertRaises(ValueError):
+                save_safe_settings(cfg_path, example, {"scheduler": {"pages_push_interval_min": 1}})
+
+
 if __name__ == "__main__":
     unittest.main()
