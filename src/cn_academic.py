@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.request
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
+from itertools import zip_longest
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
+
+from .db import sha256_bytes, sha256_text
+
+CN_ACADEMIC_KEYWORDS: list[str] = [
+    "A-share alpha factor", "A-share multi-factor", "CSI 300 factor model",
+    "CSI 500 stock return", "A-share momentum factor", "A-share reversal factor",
+    "A-share idiosyncratic volatility", "A-share stock liquidity factor",
+    "cross-sectional asset pricing China", "quantitative stock selection China",
+    "earnings surprise A-share", "machine learning alpha factor China",
+    "量化选股", "多因子", "量价因子", "选股因子", "指数增强", "行业轮动",
+    "反转因子", "动量因子", "波动率因子", "A股因子模型",
+]
+CN_TOP_JOURNAL_ISSNS: tuple[str, ...] = (
+    "1002-7246", "1002-5502", "1000-6788", "1003-207X", "1007-9807", "1000-3894",
+)
+
+_WORKS = "https://api.openalex.org/works"
+_FIELDS = ("id,doi,title,publication_date,abstract_inverted_index,open_access,"
+           "primary_location,best_oa_location,locations,authorships,referenced_works")
+_FINANCE = re.compile(
+    r"选股|多因子|量价因子|动量因子|反转因子|波动率因子|基本面因子|因子挖掘|因子构建|因子模型|"
+    r"资产定价|量化选股|量化投资|量化交易|指数增强|行业轮动|截面收益|超额收益|"
+    r"股票收益|股市收益|收益率预测|A股.*(?:因子|选股|动量|反转|波动|收益)|沪深300|中证500|中证1000|"
+    r"\b(?:a[- ]shares?|csi\s*(?:300|500|1000)|alpha factors?|"
+    r"factor (?:investing|models?|portfolios?|premia|pricing)|multi[- ]factor|"
+    r"cross[- ]sectional (?:stock |equity |asset )?returns?|"
+    r"stock (?:return|returns|momentum|reversal|liquidity|volatility|selection)|"
+    r"equity (?:return|returns|premium|premia|factor)|expected (?:stock |equity )?returns?|"
+    r"return predictability|idiosyncratic volatility|earnings surprise|"
+    r"fama[- ](?:french|macbeth)|asset pricing|quantitative (?:investing|investment|trading)|"
+    r"sharpe ratio)\b",
+    re.I,
+)
+_NOISE = re.compile(
+    r"新质生产力|绿色金融|碳中和|碳排放|蓝碳|碳市场|气候变化|气候风险|重污染|数字化转型|"
+    r"中小企业|乡村振兴|供应链金融|企业治理|ESG评级|可持续发展|"
+    r"临床|疾病|基因|生物学|地理|材料|土壤|生态|细胞|病患|"
+    r"\b(?:new quality productive|green finance|green innovation|green investor|"
+    r"carbon (?:emission|market|neutral|stocks?)|blue carbon|climate (?:change|transition|risk)|"
+    r"sustainability|sustainable development|esg (?:rating|reporting|performance)|"
+    r"digital transformation|sme development|corporate governance|rural|agriculture|supply chain|"
+    r"clinical|patients?|disease|medical|biology|genetic|genome|protein|cancer|cells?|"
+    r"geograph\w*|materials?|soil|forest|fish stocks?|livestock|biodiversity|"
+    r"benchmark for|fineval|mm-fineval)\b",
+    re.I,
+)
+_HARD_FACTOR = re.compile(
+    r"alpha factors?|multi[- ]factor|factor models?|量价因子|多因子|选股因子",
+    re.I,
+)
+_PACE_LOCK = threading.Lock()
+_NEXT_REQUEST = 0.0
+_RATE_LIMITED_UNTIL = 0.0
+
+
+def reset_rate_limit_cooldown() -> None:
+    """Clear the shared OpenAlex 429 cooldown timer (for tests)."""
+    global _RATE_LIMITED_UNTIL
+    with _PACE_LOCK:
+        _RATE_LIMITED_UNTIL = 0.0
+
+
+def reconstruct_abstract(inverted_index: dict[str, list[int]] | None) -> str:
+    words = {}
+    for word, positions in (inverted_index or {}).items():
+        if not isinstance(positions, list):
+            continue
+        for index in positions:
+            if type(index) is int and index >= 0:
+                words[index] = word
+    return " ".join(words[i] for i in sorted(words)).strip()
+
+
+def _mailto():
+    return (os.getenv("OPENALEX_MAILTO") or os.getenv("CROSSREF_MAILTO")
+            or "quant-research@agentmatrix.local").strip()
+
+
+def _retry_delay(header, attempt):
+    if header:
+        try:
+            return max(0, float(header))
+        except ValueError:
+            try:
+                return max(0, parsedate_to_datetime(header).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return 2 ** attempt
+
+
+def _fetch(url, limit):
+    global _NEXT_REQUEST, _RATE_LIMITED_UNTIL
+    is_api = url.startswith(_WORKS)
+    max_attempts = 3 if is_api else 1
+    req_timeout = 15 if is_api else 10
+    request = urllib.request.Request(url, headers={
+        "User-Agent": f"FactorResearchBot/1.0 (mailto:{_mailto()})",
+    })
+    for attempt in range(max_attempts):
+        with _PACE_LOCK:
+            now = time.monotonic()
+            if is_api and now < _RATE_LIMITED_UNTIL:
+                raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
+            wait = _NEXT_REQUEST - now
+            if wait > 0:
+                time.sleep(wait)
+            _NEXT_REQUEST = time.monotonic() + (0.5 if is_api else 0.2)
+        try:
+            with urllib.request.urlopen(request, timeout=req_timeout) as response:
+                final_url = getattr(response, "url", url)
+                if isinstance(final_url, str) and urlsplit(final_url).scheme != "https":
+                    raise ValueError("Expected HTTPS")
+                data = response.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("Source file exceeds size limit")
+                return data
+        except HTTPError as exc:
+            delay = _retry_delay((exc.headers or {}).get("Retry-After"), attempt)
+            exc.close()
+            if (
+                attempt == max_attempts - 1
+                or not (exc.code == 429 or 500 <= exc.code < 600)
+                or (exc.code == 429 and delay > 15)
+            ):
+                if is_api and exc.code == 429:
+                    cooldown = min(max(delay, 300.0), 1800.0)
+                    with _PACE_LOCK:
+                        _RATE_LIMITED_UNTIL = max(_RATE_LIMITED_UNTIL, time.monotonic() + cooldown)
+                raise
+            time.sleep(min(delay, 10.0))
+        except (URLError, TimeoutError, HTTPException, OSError):
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+
+
+def _query(path="", **params):
+    params.update(mailto=_mailto(), select=_FIELDS)
+    return json.loads(_fetch(_WORKS + path + "?" + urlencode(params), 16_000_000))
+
+
+def _work_id(value):
+    match = re.fullmatch(r"(?:https?://openalex\.org/)?(W[0-9]+)", str(value or ""), re.I)
+    return match.group(1).upper() if match else ""
+
+
+def _doi(value):
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (value or "").strip().lower())
+
+
+def _authors(item):
+    authors = []
+    institutions = []
+    for entry in item.get("authorships") or []:
+        name = (entry.get("author") or {}).get("display_name")
+        if name:
+            authors.append(name)
+        for org in entry.get("institutions") or []:
+            name = org.get("display_name")
+            if org.get("country_code") == "CN" and name and name not in institutions:
+                institutions.append(name)
+    return ", ".join(authors), ", ".join(institutions)
+
+
+def _oa_pdf(item):
+    location = item.get("primary_location") or {}
+    best_oa = item.get("best_oa_location") or {}
+    access = item.get("open_access") or {}
+    if access.get("is_oa") is False:
+        return None
+    candidates: list[str | None] = [
+        location.get("pdf_url") if location.get("is_oa") is not False else None,
+        best_oa.get("pdf_url") if best_oa.get("is_oa") is not False else None,
+    ]
+    for loc in item.get("locations") or []:
+        if isinstance(loc, dict) and loc.get("is_oa") is not False and loc.get("pdf_url"):
+            candidates.append(loc.get("pdf_url"))
+    candidates.append(access.get("oa_url"))
+    unique_urls = [u for u in dict.fromkeys(candidates) if u][:2]
+    for url in unique_urls:
+        try:
+            parts = urlsplit(url)
+            if parts.scheme != "https" or not parts.hostname or parts.username is not None:
+                continue
+            arxiv = parts.hostname in ("arxiv.org", "www.arxiv.org") and parts.path.startswith("/pdf/")
+            if not (parts.path.lower().endswith(".pdf") or arxiv):
+                continue
+            raw = _fetch(url, 25_000_000)
+            if raw.startswith(b"%PDF"):
+                return raw
+        except (ValueError, OSError, HTTPException):
+            continue
+    return None
+
+
+def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = False):
+    wid = _work_id(item.get("id"))
+    title = (item.get("title") or "").strip()
+    abstract = reconstruct_abstract(item.get("abstract_inverted_index"))
+    text = title + " " + abstract
+    if not wid or not title or not abstract or not _FINANCE.search(text):
+        return "irrelevant"
+    if _NOISE.search(title) or (_NOISE.search(abstract) and not _HARD_FACTOR.search(text)):
+        return "irrelevant"
+    doi = _doi(item.get("doi"))
+    aid = "openalex_" + wid
+    if store.has_article(aid) or (doi and store.has_article("crossref_" + sha256_text(doi)[:24])):
+        return "duplicate"
+    authors, institution = _authors(item)
+    published = item.get("publication_date") or ""
+    url = (item.get("primary_location") or {}).get("landing_page_url")
+    url = url or ("https://doi.org/" + doi if doi else item["id"])
+    raw = _oa_pdf(item) if download_pdf else None
+    if require_pdf and not raw:
+        return "no_pdf"
+    folder.mkdir(parents=True, exist_ok=True)
+    if raw:
+        path = folder / (aid + ".pdf")
+        category = "downloaded_pdf"
+    else:
+        refs = ", ".join(item.get("referenced_works") or [])
+        raw = (f"Title: {title}\nOpenAlex ID: {item['id']}\nDOI: {doi}\nAuthors: {authors}\n"
+               f"CN Institutions: {institution}\nPublished: {published}\nURL: {url}\n"
+               f"Referenced Works: {refs}\n\nAbstract:\n{abstract}\n").encode("utf-8")
+        path = folder / (aid + "_abstract.txt")
+        category = "abstract_only"
+    path.write_bytes(raw)
+    domestic = kind != "openalex_reference"
+    added = store.upsert_article(
+        aid, doi or wid, kind, title, authors=authors, institution=institution, published=published,
+        url=url, local_path=str(path), sha256=sha256_bytes(raw), status="READY",
+        region="cn" if domestic else "overseas",
+        source_type="cn_academic" if domestic else "academic_paper",
+        priority_weight=1.6 if domestic else 0.6,
+    )
+    return category if added else "duplicate"
+
+
+def ingest_cn_academic(store, download_dir: Path, *, keyword: str = "", page: int = 1,
+                       per_page: int = 20, journal_mode: bool = False, download_pdf: bool = True,
+                       require_pdf: bool = False, on_progress=None) -> dict[str, Any]:
+    scope = "authorships.institutions.country_code:CN"
+    search = keyword
+    if journal_mode:
+        scope = "primary_location.source.issn:" + "|".join(CN_TOP_JOURNAL_ISSNS)
+        search = keyword or "factor OR 因子 OR 股票 OR 收益 OR 量化"
+    filt = scope + ",has_abstract:true"
+    if require_pdf and download_pdf:
+        filt += ",open_access.is_oa:true"
+    params = {"filter": filt, "sort": "publication_date:desc",
+              "page": page, "per-page": per_page}
+    if search:
+        params["search"] = search
+    if on_progress:
+        on_progress()
+    items = _query(**params)["results"]
+    result = dict(received=len(items), usable=0, added=0, downloaded_pdf=0, abstract_only=0,
+                  skipped=0, skipped_no_pdf=0, page=page, keyword=keyword)
+    kind = "cn_journal" if journal_mode else "cn_openalex"
+    for item in items:
+        if on_progress:
+            on_progress()
+        category = _save_work(store, Path(download_dir), item, kind, download_pdf,
+                              require_pdf=require_pdf)
+        if category != "irrelevant":
+            result["usable"] += 1
+        if category == "no_pdf":
+            result["skipped"] += 1
+            result["skipped_no_pdf"] += 1
+        elif category in ("irrelevant", "duplicate"):
+            result["skipped"] += 1
+        else:
+            result["added"] += 1
+            result[category] += 1
+    return result
+
+
+def _seed_ids(store):
+    with store.transaction() as conn:
+        rows = conn.execute("""
+            SELECT a.work_id FROM articles a JOIN factors f USING(article_id)
+            WHERE a.work_id LIKE '10.%/%' OR a.work_id LIKE '%doi.org/10.%/%'
+               OR a.work_id LIKE 'doi:10.%/%' OR a.work_id LIKE 'https://openalex.org/W%'
+               OR a.work_id GLOB 'W[0-9]*'
+            GROUP BY a.work_id
+            ORDER BY MAX(f.evidence_verified) DESC, MAX(f.team_impact_score) DESC, MAX(a.region='cn') DESC,
+                     MAX(f.created_at) DESC LIMIT 2
+        """).fetchall()
+    return [row[0] for row in rows]
+
+
+def _new_references(store, refs, seen, limit):
+    shared = set()
+    if len(refs) == 2:
+        shared = set(refs[0]).intersection(refs[1])
+    candidates = []
+    for group in zip_longest(*refs):
+        for wid in group:
+            if wid and wid not in seen:
+                seen.add(wid)
+                candidates.append(wid)
+    candidates.sort(key=lambda wid: wid not in shared)
+    ids = []
+    for wid in candidates:
+        if not store.has_article("openalex_" + wid):
+            ids.append(wid)
+            if len(ids) >= limit:
+                break
+    return ids
+
+
+def ingest_citation_snowball(store, download_dir: Path, *, max_refs: int = 5,
+                             require_pdf: bool = False, on_progress=None) -> dict[str, Any]:
+    result = dict(checked=0, added=0, skipped=0)
+    if max_refs <= 0:
+        return result
+    try:
+        seeds = _seed_ids(store)
+    except (sqlite3.Error, AttributeError, TypeError):
+        result["skipped"] += 1
+        return result
+    refs = []
+    seen = set()
+    for seed in seeds:
+        if on_progress:
+            on_progress()
+        try:
+            key = _work_id(seed) or "https://doi.org/" + quote(_doi(seed), safe="/")
+            work = _query("/" + key)
+            seen.add(_work_id(work.get("id")))
+            refs.append([_work_id(ref) for ref in work.get("referenced_works") or []])
+        except (OSError, ValueError, HTTPException, TypeError, AttributeError):
+            result["skipped"] += 1
+    try:
+        ids = _new_references(store, refs, seen, max_refs)
+    except sqlite3.Error:
+        result["skipped"] += 1
+        return result
+    if not ids:
+        return result
+    if on_progress:
+        on_progress()
+    result["checked"] = len(ids)
+    try:
+        filt = "openalex_id:" + "|".join(ids) + ",has_abstract:true"
+        if require_pdf:
+            filt += ",open_access.is_oa:true"
+        items = _query(filter=filt, **{"per-page": len(ids)})["results"]
+        items.sort(key=lambda item: (not _authors(item)[1], item.get("publication_date") or ""))
+    except (OSError, ValueError, HTTPException, KeyError, TypeError, AttributeError):
+        result["skipped"] += len(ids)
+        return result
+    pending = set(ids)
+    for item in items:
+        if on_progress:
+            on_progress()
+        try:
+            wid = _work_id(item.get("id"))
+            if wid not in pending:
+                continue
+            pending.remove(wid)
+            kind = "cn_openalex" if _authors(item)[1] else "openalex_reference"
+            doi = _doi(item.get("doi"))
+            if doi:
+                with store.transaction() as conn:
+                    if conn.execute(
+                        "SELECT 1 FROM articles WHERE lower(work_id) IN (?, ?) LIMIT 1",
+                        (doi, "https://doi.org/" + doi),
+                    ).fetchone():
+                        continue
+            category = _save_work(store, Path(download_dir), item, kind, download_pdf=require_pdf, require_pdf=require_pdf)
+            if category in ("abstract_only", "downloaded_pdf"):
+                result["added"] += 1
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    result["skipped"] += len(ids) - result["added"]
+    return result

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import unicodedata
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -60,16 +61,37 @@ METRIC_RE = (
     else re.compile(r"(?<![A-Za-z0-9_])(?:rank[ \t_-]*)?IC(?:[ \t_-]*IR)?(?![A-Za-z0-9_])|秩?信息系数", re.I)
 )
 METHOD_RE = re.compile(
-    r"构造|定义|计算公式|因子构建|因子计算|factor construction|defined as|we define|lookback|formula|"
+    r"构造|定义|计算公式|因子构建|因子计算|因子定义|指标构建|计算方式|计算步骤|"
+    r"截面标准化|市值中性化|行业中性化|"
+    r"factor construction|defined as|we define|lookback|formula|"
     r"cross-sectional|momentum|reversal|volatility|illiquidity|turnover|beta|idiosyncratic|"
     r"\\frac|\\sum|\\ln|eq\.|equation\s*\(\d+\)",
     re.I,
 )
 EMPIRICAL_RE = re.compile(
-    r"Rank\s*IC|ICIR|信息系数|Sharpe|夏普|多空|分层|t-stat|t-value|Fama-MacBeth|alpha|超额收益|Table\s+\d|表\s*\d",
+    r"Rank\s*IC|ICIR|信息系数|Sharpe|夏普比率|夏普|信息比率|多空年化|多空|"
+    r"分层回测|分层|分组收益|十分组|五分组|年化超额|最大回撤|胜率|换手率|"
+    r"t-stat|t-value|Fama-MacBeth|alpha|超额收益|Table\s+\d|表\s*\d",
     re.I,
 )
 NOISE_SECTION_RE = re.compile(r"^\s*(References|Bibliography|参考文献|Appendix\s+Tables|Acknowledgements)\b", re.I | re.M)
+CN_NOISE_PAGE_RE = re.compile(
+    r"免责声明|分析师声明|法律声明|投资评级说明|重要提示|证券研究报告.*目录|"
+    r"风险提示.*不构成投资建议|版权所有|公司声明"
+)
+_LOW_SIGNAL_SOURCES = frozenset(
+    ("cn_openalex", "cn_journal", "crossref_abstract", "openalex_reference")
+)
+_ABSTRACT_HEADER_RE = re.compile(
+    r"^(?:Title|OpenAlex ID|DOI|Authors|CN Institutions|Published|URL|Referenced Works|"
+    r"Work ID|Source|Date|Evidence Level|Market|Factor Name|Known Gaps):\s.*$",
+    re.M,
+)
+_FORMULA_SIGNAL_RE = re.compile(
+    r"=|\s/\s|[A-Za-z0-9_)\]]/[A-Za-z0-9_(\[]|std\(|log\(|sum\(|"
+    r"因子构建|因子定义|计算公式|Rank\s*IC|ICIR|多空|分层|动量|反转|换手率|波动率",
+    re.I,
+)
 
 
 @dataclass
@@ -91,6 +113,9 @@ def _extract_pdf_pages(raw: bytes) -> list[str]:
     try:
         import pymupdf  # type: ignore
 
+        with suppress(Exception):
+            pymupdf.TOOLS.mupdf_display_errors(False)
+            pymupdf.TOOLS.mupdf_display_warnings(False)
         doc = pymupdf.open(stream=raw, filetype="pdf")
         try:
             pages = [page.get_text("text") or "" for page in doc]
@@ -180,6 +205,34 @@ def parse_document(path: Path | str, cache_dir: Path | None = None) -> ParsedDoc
     return assemble(pages)
 
 
+def is_low_signal_document(
+    doc: ParsedDocument,
+    article: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """0-Token gate: skip short abstract-only text files without any formula/factor signal."""
+    if doc.format == "pdf":
+        return False, ""
+    full_text = "\n".join(doc.pages).strip()
+    source_kind = str((article or {}).get("source_kind") or "")
+    is_abstract = (
+        "_abstract.txt" in doc.path.name.lower()
+        or source_kind in _LOW_SIGNAL_SOURCES
+    )
+    if len(full_text) < 2800 and is_abstract:
+        # Strip metadata header lines and URLs so `https://` or `DOI: 10.x/y` never fake `/`
+        body = _ABSTRACT_HEADER_RE.sub("", full_text)
+        body = re.sub(r"https?://\S+", "", body)
+        has_signal = bool(
+            METHOD_RE.search(body)
+            or METRIC_RE.search(body)
+            or EMPIRICAL_RE.search(body)
+            or _FORMULA_SIGNAL_RE.search(body)
+        )
+        if not has_signal:
+            return True, "纯摘要且无公式/因子定义信号，0-Token跳过"
+    return False, ""
+
+
 def score_page_signal(page_text: str, page_num: int, total_pages: int) -> float:
     """Heuristic zero-token relevance score for selecting factor-dense pages."""
     text = page_text.strip()
@@ -200,6 +253,9 @@ def score_page_signal(page_text: str, page_num: int, total_pages: int) -> float:
     # Formula density bonus (=, /, -, sum, fraction indicators)
     eq_hits = len(re.findall(r"[=≈]|∑|√|ln\(|log\(|std\(|mean\(", text))
     score += min(eq_hits, 8) * 0.6
+    # Penalize Chinese broker boilerplate/disclaimer/cover/TOC pages
+    if CN_NOISE_PAGE_RE.search(text):
+        score -= 4.0 if (eq_hits == 0 and metric_hits == 0) else 1.5
     return score
 
 

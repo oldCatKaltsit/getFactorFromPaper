@@ -6,21 +6,23 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from urllib.error import HTTPError
 
 from . import PACKAGE_ROOT
 from .activity import AgentActivityTracker
 from .cn_sources import CN_INBOX_CHANNELS, ingest_cn_industry_sources
-from .source_policy import compute_region_quota
+from .source_policy import compute_region_quota, evaluate_overseas_gate
 from .crossref import ingest_crossref, ingest_bibtex
 from .reports_feed import refresh
 from .dashboard import render
 from .budget import Budget, usage
 from .db import StateStore
 from .ingest import ingest_arxiv, ingest_catalog_seeds, ingest_inbox
-from .llm_client import MockLLMClient, OpenAICompatClient
+from .llm_client import MAX_COMPANY_CONTEXT_TOKENS, MockLLMClient, OpenAICompatClient
 
 
 _WRITE_LOCK = threading.Lock()
@@ -114,20 +116,32 @@ def split_agent_pool(total_workers: int, scout_workers: int = 5) -> tuple[int, i
     return scouts, readers
 
 
-def build_scout_ids(scout_workers: int = 5) -> list[str]:
-    """Return active scout agent IDs for a configured scout_workers count (1..20)."""
+def build_scout_ids(scout_workers: int = 5, domestic_ratio: float = 0.9) -> list[str]:
+    """Return active scout agent IDs (len == scout_workers, 1..20), prioritizing domestic channels when domestic_ratio >= 0.6."""
     n = max(1, min(20, int(scout_workers or 5)))
+    ratio = min(1.0, max(0.0, float(domestic_ratio)))
+    if ratio >= 0.99:
+        ids = ["scout-eastmoney", "scout-eastmoney-2", "scout-sina",
+               "scout-cn-fund", "scout-cn-arxiv", "scout-local"]
+        return ids[:n] + [f"scout-cn-acad-{i}" for i in range(1, n - len(ids) + 1)]
     if n == 1:
         return ["scout-arxiv"]
-    if n == 2:
-        return ["scout-arxiv", "scout-crossref-1"]
-    if n == 3:
-        return ["scout-arxiv", "scout-crossref-1", "scout-eastmoney"]
-    if n == 4:
-        return ["scout-arxiv", "scout-crossref-1", "scout-crossref-2", "scout-eastmoney"]
-    return ["scout-arxiv", "scout-eastmoney", "scout-local"] + [
-        f"scout-crossref-{i}" for i in range(1, n - 2)
-    ]
+    if ratio < 0.6:
+        if n <= 4:
+            ids = ["scout-arxiv", "scout-crossref-1"]
+            if n == 4:
+                ids.append("scout-crossref-2")
+            if n >= 3:
+                ids.append("scout-eastmoney")
+            return ids
+        return ["scout-arxiv", "scout-eastmoney", "scout-local"] + [
+            f"scout-crossref-{i}" for i in range(1, n - 2)
+        ]
+    # Domestic-majority scout pool (e.g. 9:1): keep 1 arXiv + 1..2 Crossref, allocate all remaining slots to CN channels
+    ids = ["scout-arxiv", "scout-eastmoney", "scout-cn-arxiv", "scout-sina", "scout-cn-fund", "scout-local"]
+    if n >= 7 and compute_region_quota(n, ratio)[1] >= 2:
+        ids.append("scout-crossref-1")
+    return ids[:n] + [f"scout-cn-acad-{i}" for i in range(1, n - len(ids) + 1)]
 
 
 class Scheduler:
@@ -143,13 +157,18 @@ class Scheduler:
         self.offline = offline
         self.inbox = inbox or PACKAGE_ROOT / 'inbox'
         self.config_path = Path(config_path) if config_path else None
+        self._config_mtime = None
         self.cursor = folder / 'schedule.json'
         self.state = json.loads(self.cursor.read_text('utf8')) if self.cursor.exists() else {}
         self.retry_after = 600
         self.errors = {}
         self.result = {}
         self._lock = threading.Lock()
+        self._dual_engine = False
+        self.scout_active = 0
+        self._cooldowns = {}
         self._effective_scouts = 1
+        self.overseas_gate: dict = {"allow_overseas": True, "allowed_overseas": 2, "today_cn": 0, "today_overseas": 0, "reason": ""}
         self._apply_worker_split()
 
     def _apply_worker_split(self):
@@ -158,24 +177,65 @@ class Scheduler:
         self.runner.max_workers = readers
         self.store.academic_weight = self.settings.get('academic_weight', 0.6)
         self.runner.config.setdefault('scheduler', {})['domestic_ratio'] = self.settings.get('domestic_ratio', 0.9)
+        self.runner.config.setdefault('scheduler', {})['strict_evidence'] = bool(self.settings.get('strict_evidence', False))
 
     def _reload_live_settings(self):
-        if self.config_path and self.config_path.is_file():
-            with suppress(Exception):
+        raw = {}
+        if self.config_path:
+            with suppress(OSError, ValueError):
+                mtime = self.config_path.stat().st_mtime_ns
                 raw = json.loads(self.config_path.read_text(encoding='utf-8'))
-                sched = raw.get('scheduler') or {}
-                for key in (
-                    'scout_workers', 'continuous_search', 'search_hours', 'search_results',
-                    'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
-                    'daily_rmb', 'daily_tokens', 'domestic_ratio', 'cn_sources_enabled', 'academic_weight',
-                ):
-                    if key in sched:
-                        self.settings[key] = sched[key]
-                bud = raw.get('budget') or {}
-                for key in ('max_cost_rmb', 'max_total_tokens'):
-                    if key in bud:
-                        self.runner.config.setdefault('budget', {})[key] = bud[key]
-                        self.runner.budget[key] = bud[key]
+                self._config_mtime = mtime
+        sched = raw.get('scheduler') or {}
+        bud = raw.get('budget') or {}
+        runner = self.runner
+        try:
+            limits = Budget.read_limits({**runner.budget, **bud}, {**self.settings, **sched})
+        except ValueError:
+            limits = None
+        for key in (
+            'scout_workers', 'continuous_search', 'search_hours', 'search_results',
+            'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
+            'daily_rmb', 'daily_tokens', 'domestic_ratio', 'cn_sources_enabled',
+            'academic_weight', 'cn_academic_enabled', 'sina_reports_enabled',
+            'cn_academic_require_pdf', 'cn_arxiv_enabled',
+            'eastmoney_api_enabled', 'strict_evidence', 'overseas_burst_cap', 'cn_max_per_site',
+        ):
+            if key in sched and (limits is not None or key not in ('daily_rmb', 'daily_tokens')):
+                self.settings[key] = sched[key]
+        if limits is not None:
+            for key in ('max_cost_rmb', 'max_total_tokens'):
+                if key in bud:
+                    runner.config.setdefault('budget', {})[key] = bud[key]
+                    runner.budget[key] = bud[key]
+        guard = runner.guard
+        provider = raw.get('provider') or {}
+        client = runner.client
+        if isinstance(client, OpenAICompatClient) and isinstance(provider, dict):
+            with suppress(TypeError, ValueError, OverflowError):
+                timeout = int(provider.get('timeout_sec', client.timeout_sec))
+                tokens = int(provider.get('max_tokens', client.max_tokens))
+                cap = int(provider.get('max_tokens_cap', client.max_tokens_cap))
+                if min(timeout, tokens, cap) > 0:
+                    with guard.lock if guard is not None else nullcontext():
+                        client.timeout_sec = timeout
+                        client.set_output_limits(tokens, cap)
+                        if guard is not None:
+                            guard.output = min(client.max_tokens_cap, MAX_COMPANY_CONTEXT_TOKENS)
+        if guard is not None and limits is not None:
+            with guard.lock:
+                old_limits = dict(guard.limits)
+                guard.limits = limits
+                key = guard.reason
+                old_lim = old_limits.get(key, 0) if key else 0
+                new_lim = limits.get(key, 0) if key else 0
+                relaxed = key in limits and (new_lim <= 0 or (old_lim > 0 and new_lim > old_lim))
+                if relaxed and (new_lim <= 0 or usage(self.store)[key] < new_lim):
+                    guard.reason = None
+                if relaxed and runner._budget_tripped and not guard.reason and not self._budget_reason():
+                    runner._budget_tripped = False
+                    if not runner.stop_file.exists():
+                        runner._stop_event.clear()
         self._apply_worker_split()
 
     def status(self, phase, **extra):
@@ -187,39 +247,60 @@ class Scheduler:
             res_copy = dict(self.result)
             err_copy = dict(self.errors)
             next_search = self.state.get('next_search')
+            gate_copy = dict(self.overseas_gate)
+            if self._dual_engine:
+                extra.update(dual_engine=True, scout_active=self.scout_active,
+                             scout_workers=self._effective_scouts, reader_workers=self.runner.max_workers)
+                if phase == 'idle' and (self.scout_active or extra.get('reader_active')):
+                    phase = 'running'
         snapshot = dict(candidates=candidates, verified=verified, updated=now.isoformat(timespec='seconds'), phase=phase, model=self.runner.client.model,
                         pid=os.getpid(), sources=res_copy, errors=err_copy,
                         materials=sources(self.store), queue=self.store.article_status_counts(), spend=usage(self.store),
-                        next_search=next_search, **extra)
+                        next_search=next_search, overseas_throttled=not gate_copy.get('allow_overseas', True),
+                        overseas_gate=gate_copy, yield_stats=self.store.yield_stats(), **extra)
         write(self.folder / 'status.json', snapshot)
         write(self.folder / 'dashboard.html', render(snapshot))
         return snapshot
 
     def progress(self):
-        if (self.folder / 'STOP').exists():
+        if (self.folder / 'STOP').exists() or (self._dual_engine and self.runner._stop_event.is_set()):
             raise InterruptedError("stop requested")
-        self.status('collecting')
+        if self._dual_engine:
+            if self._pending() >= self.settings['max_backlog']:
+                raise InterruptedError("backlog full")
+        else:
+            self.status('collecting')
 
     def attempt(self, name, action):
         try:
             out = action()
             with self._lock:
                 self.result[name] = out
+                self.errors.pop(name, None)
             return True
         except InterruptedError:
             raise
         except Exception as exc:
             with self._lock:
                 if getattr(exc, 'code', None) == 429:
-                    seconds = (getattr(exc, 'headers', None) or {}).get('Retry-After', '')
+                    seconds = str((getattr(exc, 'headers', None) or {}).get('Retry-After', ''))
                     self.retry_after = max(1800, int(seconds) if seconds.isdigit() else 0)
+                if self._dual_engine:
+                    delay = self.retry_after if getattr(exc, 'code', None) == 429 else 600
+                    self._cooldowns[name] = time.time() + delay
                 self.errors[name] = type(exc).__name__ + str(getattr(exc, 'code', ''))
+            if isinstance(exc, HTTPError):
+                with suppress(OSError):
+                    exc.close()
             return False
 
     def _scout_step(self, name, action, detail="", *, agent_id="scout-local"):
         targets = {
-            "cn_sources": "国内私募与金工研究", "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
-            "eastmoney": "扫描东方财富研报", "catalog": "检索文献目录",
+            "cn_sources": "国内私募与基金研究", "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
+            "eastmoney": "东财研报周索引", "eastmoney_api": "东财金工策略研报",
+            "eastmoney_api_2": "东财行业量化研报", "cn_arxiv": "arXiv 中国市场研究",
+            "sina_reports": "新浪财经公开研报", "cn_journal": "国内金融核心期刊",
+            "cn_snowball": "文献引用雪球追踪", "catalog": "检索文献目录",
             "latest": "arXiv 最新论文", "history": "arXiv 历史论文",
             "crossref": "Crossref 通道 1",
         }
@@ -227,6 +308,9 @@ class Scheduler:
         if not target_label:
             if name.startswith("crossref_"):
                 target_label = f"Crossref 通道 {name.split('_', 1)[1]}"
+            elif name.startswith("cn_academic"):
+                suffix = name.split("_", 2)[2] if name.count("_") >= 2 else "1"
+                target_label = f"国内高校论文通道 {suffix}"
             else:
                 target_label = name
         fields = dict(role="联网采集", stage=name, target=target_label,
@@ -263,205 +347,263 @@ class Scheduler:
                         detail=" · ".join(filter(None, [detail, summary])), duration_s=elapsed,
                     )
 
-    def collect(self):
-        cfg = self.settings
+    def _pending(self):
+        with self.store.transaction() as conn:
+            return conn.execute("SELECT count(*) FROM articles WHERE status IN ('READY','PENDING')").fetchone()[0]
+
+    def _scout_tasks(self, streaming=False):
+        cfg = dict(self.settings)
+        ing = self.runner.config.get('ingest', {})
         s = self.state
-        ing = self.runner.config['ingest']
         now = time.time()
-        counts = self.store.article_status_counts()
-        pending = sum(counts.get(x, 0) for x in ('READY', 'PENDING'))
-        continuous = bool(cfg.get('continuous_search', False))
+        ratio = float(cfg.get('domestic_ratio', 0.9))
+        ids = build_scout_ids(self._effective_scouts, ratio)
+        downloads = self.folder / 'downloads'
+        local = 'scout-local' if 'scout-local' in ids else ids[0]
+        em_agent = 'scout-eastmoney' if 'scout-eastmoney' in ids else ids[0]
+        continuous = streaming or bool(cfg.get('continuous_search', False))
+        pending = self._pending()
+        refill = streaming or (continuous and pending == 0 and now >= s.get('min_next_search', 0))
+        period = cfg['search_hours'] * 3600
 
         def _run_local():
-            self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id='scout-local')
-            if not self.offline and time.time() >= s.get('next_bib', 0):
-                if not self._scout_step(
-                    'scholar_bib',
-                    lambda: ingest_bibtex(self.store, self.folder / 'downloads/crossref', self.inbox),
-                    agent_id='scout-local',
-                ):
+            self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id=local)
+            if not self.offline and ratio < 0.99 and self.overseas_gate['allow_overseas'] and now >= s.get('next_bib', 0):
+                if not self._scout_step('scholar_bib', lambda: ingest_bibtex(
+                        self.store, downloads / 'crossref', self.inbox), agent_id=local):
                     with self._lock:
                         s['next_bib'] = time.time() + self.retry_after
-                        write(self.cursor, s)
 
-        search_due = now >= s.get('next_search', 0)
-        refill_due = (
-            continuous
-            and pending == 0
-            and now >= s.get('min_next_search', 0)
-        )
-        if self.offline or (not search_due and not refill_due):
-            _run_local()
-            return
+        tasks = {'inbox': _run_local}
+        if self.offline or pending >= cfg['max_backlog'] or (not refill and now < s.get('next_search', 0)):
+            return tasks
 
-        if pending >= cfg['max_backlog']:
-            _run_local()
-            return
+        today = self.store.region_stats()['today']
+        gate = evaluate_overseas_gate(today['cn'], today['overseas'], 1.0 if ratio >= 0.99 else ratio,
+                                      burst_cap=int(cfg.get('overseas_burst_cap', 2)))
+        with self._lock:
+            self.overseas_gate = gate
 
-        keys = ing['arxiv_keywords']
-        ratio = cfg.get('domestic_ratio', 0.9)
+        def due(key):
+            return refill or now >= s.get(key, 0)
 
         def overseas_limit(size):
-            if ratio >= 1:
+            if not size or not gate['allow_overseas']:
                 return 0
             return max(1, compute_region_quota(size, ratio)[1])
 
+        def _run_cn_funds():
+            ok = self._scout_step('cn_sources', lambda: ingest_cn_industry_sources(
+                self.store, downloads / 'cn', cfg, on_progress=self.progress),
+                agent_id='scout-cn-fund' if 'scout-cn-fund' in ids else em_agent)
+            with self._lock:
+                s['next_cn'] = time.time() + (max(600, period) if ok else self.retry_after)
+
+        def _run_index():
+            ok = self._scout_step('eastmoney', lambda: refresh(self.store, downloads / 'eastmoney', cfg),
+                                  agent_id=em_agent)
+            with self._lock:
+                s['next_reports'] = time.time() + (period if ok else self.retry_after)
+
+        def _run_eastmoney(qtype):
+            from .reports_feed import ingest_eastmoney_api
+            primary = qtype == 2
+            key = 'em_api_page' if primary else 'em_api_page_2'
+            em_page = int(s.get(key, 1))
+            # 70% history pagination + 30% page 1 latest increment
+            page = 1 if not streaming and em_page % 3 == 0 else em_page
+            ok = self._scout_step(
+                'eastmoney_api' if primary else 'eastmoney_api_2',
+                lambda: ingest_eastmoney_api(self.store, downloads / 'eastmoney', cfg,
+                                             page=page, qtype=qtype, on_progress=self.progress),
+                f"{'策略金工' if primary else '行业量化'}第 {page} 页",
+                agent_id=em_agent if primary else 'scout-eastmoney-2',
+            )
+            if ok:
+                with self._lock:
+                    s[key] = em_page % max(5, int(cfg['history_pages']) * 3) + 1
+
+        def _run_sina():
+            from .reports_feed import ingest_sina_reports
+            sp = int(s.get('sina_page', 1))
+            page = 1 if not streaming and sp % 3 == 0 else sp
+            ok = self._scout_step(
+                'sina_reports',
+                lambda: ingest_sina_reports(self.store, downloads / 'sina', cfg, page=page,
+                                            max_articles=max(4, min(12, int(cfg.get('report_downloads') or 8))),
+                                            on_progress=self.progress),
+                f"策略公开研报第 {page} 页", agent_id='scout-sina' if 'scout-sina' in ids else em_agent,
+            )
+            with self._lock:
+                if ok:
+                    s['sina_page'] = sp % max(5, int(cfg['history_pages']) * 2) + 1
+                s['next_sina'] = time.time() + (period if ok else self.retry_after)
+
+        def _run_cn_arxiv():
+            from .ingest import ingest_cn_arxiv
+            offset = int(s.get('cn_arxiv_offset', 0))
+            size = min(20, int(cfg['search_results']))
+            ok = self._scout_step(
+                'cn_arxiv', lambda: ingest_cn_arxiv(self.store, downloads / 'cn_arxiv',
+                                                    start=offset, max_results=size, on_progress=self.progress),
+                f"偏移 {offset}", agent_id='scout-cn-arxiv',
+            )
+            if ok:
+                with self._lock:
+                    s['cn_arxiv_offset'] = (offset + size) % (size * max(1, cfg['history_pages']))
+
+        def _run_academic(name, agent, journal):
+            from .cn_academic import CN_ACADEMIC_KEYWORDS, ingest_cn_academic
+            with self._lock:
+                if journal:
+                    kw = '国内金融核心期刊'
+                    page = int(s.get('cn_journal_page', 1))
+                    s['cn_journal_page'] = page % max(5, cfg['history_pages']) + 1
+                else:
+                    pos = int(s.get('cn_acad_kw', 0)) % len(CN_ACADEMIC_KEYWORDS)
+                    kw = CN_ACADEMIC_KEYWORDS[pos]
+                    s['cn_acad_kw'] = (pos + 1) % len(CN_ACADEMIC_KEYWORDS)
+                    pages = s.setdefault('cn_acad_pages', {})
+                    page = int(pages.get(kw, 1))
+                    pages[kw] = page % max(5, cfg['history_pages']) + 1
+            self.progress()
+            self._scout_step(
+                name, lambda: ingest_cn_academic(
+                    self.store, downloads / 'cn_academic', keyword="" if journal else kw, page=page,
+                    per_page=15, journal_mode=journal, download_pdf=True,
+                    require_pdf=bool(cfg.get('cn_academic_require_pdf', True)), on_progress=self.progress,
+                ), f"{kw} · 第 {page} 页", agent_id=agent,
+            )
+
+        def _run_snowball():
+            from .cn_academic import ingest_citation_snowball
+            self._scout_step('cn_snowball', lambda: ingest_citation_snowball(
+                self.store, downloads / 'cn_academic', max_refs=5,
+                require_pdf=bool(cfg.get('cn_academic_require_pdf', True)),
+                on_progress=self.progress),
+                "高价值种子 1 层引用扩展", agent_id=academic[-1])
+            with self._lock:
+                s['next_snowball'] = time.time() + max(3600, period * 4)
+
+        keys = ing.get('arxiv_keywords', [])
         count = overseas_limit(cfg['search_results'])
-        n = count - count // 2
-        self._apply_worker_split()
-        scout_workers = self._effective_scouts
-        scout_ids = build_scout_ids(scout_workers)
-        local_agent = 'scout-local' if 'scout-local' in scout_ids else scout_ids[0]
-        em_agent = 'scout-eastmoney' if 'scout-eastmoney' in scout_ids else scout_ids[0]
-        cr_agents = [sid for sid in scout_ids if sid.startswith('scout-crossref-')]
-        arxiv_ok_holder = [True]
-
-        def _run_local_assigned():
-            self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id=local_agent)
-            if not self.offline and time.time() >= s.get('next_bib', 0):
-                if not self._scout_step(
-                    'scholar_bib',
-                    lambda: ingest_bibtex(self.store, self.folder / 'downloads/crossref', self.inbox),
-                    agent_id=local_agent,
-                ):
-                    with self._lock:
-                        s['next_bib'] = time.time() + self.retry_after
-                        write(self.cursor, s)
-
-        def _run_eastmoney():
-            if cfg.get('cn_sources_enabled', True) and now >= s.get('next_cn', 0):
-                self._scout_step(
-                    'cn_sources',
-                    lambda: ingest_cn_industry_sources(self.store, self.folder / 'downloads/cn', cfg,
-                                                       on_progress=self.progress),
-                    agent_id=em_agent,
-                )
-                with self._lock:
-                    s['next_cn'] = time.time() + max(600, cfg['search_hours'] * 3600)
-            if cfg.get('report_index') and time.time() >= s.get('next_reports', 0):
-                updated = self._scout_step(
-                    'eastmoney',
-                    lambda: refresh(self.store, self.folder / 'downloads/eastmoney', cfg),
-                    agent_id=em_agent,
-                )
-                with self._lock:
-                    s['next_reports'] = time.time() + (cfg['search_hours'] * 3600 if updated else self.retry_after)
-            catalog = PACKAGE_ROOT.parent / 'factor-flow-benchmark/datasets/literature_catalog.json'
-            if catalog.exists() and cfg.get('catalog', False):
-                self._scout_step(
-                    'catalog',
-                    lambda: ingest_catalog_seeds(self.store, catalog, self.folder / 'downloads/catalog'),
-                    agent_id=local_agent,
-                )
+        cr_rows = overseas_limit(int(cfg.get('crossref_results') or 0))
 
         def _run_arxiv():
-            if not count or time.time() < s.get('rate_limited_until', 0):
-                return
             def search(keywords, offset, size):
-                return ingest_arxiv(self.store, self.folder / 'downloads/arxiv',
-                                    categories=ing['arxiv_categories'], keywords=keywords,
-                                    start=offset, max_results=size, on_progress=self.progress)
+                return ingest_arxiv(self.store, downloads / 'arxiv', categories=ing['arxiv_categories'],
+                                    keywords=keywords, start=offset, max_results=size, on_progress=self.progress)
             self.progress()
+            n = count - count // 2
+            latest = not continuous or now >= s.get('next_latest', 0) or not cfg['history_pages']
+            if count == 1 and not streaming:
+                latest = True
             ok = True
-            need_latest = count == 1 or (not continuous) or (time.time() >= s.get('next_latest', 0))
-            if need_latest:
-                ok = self._scout_step(
-                    'latest',
-                    lambda: search(keys, 0, n),
-                    ", ".join(keys[:4]) + ("..." if len(keys) > 4 else ""),
-                    agent_id='scout-arxiv',
-                )
+            if latest:
+                ok = self._scout_step('latest', lambda: search(keys, 0, n),
+                                      ", ".join(keys[:4]) + ("..." if len(keys) > 4 else ""),
+                                      agent_id='scout-arxiv')
                 if ok:
                     with self._lock:
-                        s['next_latest'] = time.time() + cfg['search_hours'] * 3600
-            if ok and count > n and cfg['history_pages']:
+                        s['next_latest'] = time.time() + period
+            size = max(1, count - n) if streaming else count - n
+            if ok and size and cfg['history_pages'] and keys and not (streaming and latest):
                 with self._lock:
                     keyword = keys[s.get('keyword', 0) % len(keys)]
                     offsets = s.setdefault('offsets', {})
                     offset = offsets.get(keyword, 0)
-                if need_latest:
+                if latest:
                     time.sleep(6.0)
                 self.progress()
-                ok = self._scout_step(
-                    'history',
-                    lambda: search([keyword], offset, count - n),
-                    f"{keyword} · 偏移 {offset}",
-                    agent_id='scout-arxiv',
-                )
+                ok = self._scout_step('history', lambda: search([keyword], offset, size),
+                                      f"{keyword} · 偏移 {offset}", agent_id='scout-arxiv')
                 if ok:
                     with self._lock:
                         received = self.result['history']['received']
-                        more = received >= count - n
                         offsets[keyword] = ((offset + received) % (received * cfg['history_pages'])
-                                            if more else 0)
+                                            if received >= size else 0)
                         s['keyword'] = (s.get('keyword', 0) + 1) % len(keys)
-            arxiv_ok_holder[0] = ok
             if not ok:
                 with self._lock:
-                    if '429' in str(self.errors.get('latest', '')) or '429' in str(self.errors.get('history', '')):
-                        s['rate_limited_until'] = time.time() + self.retry_after
+                    s['rate_limited_until'] = time.time() + self.retry_after
+            return ok
 
-        cr_rows = overseas_limit(int(cfg['crossref_results'])) if cfg.get('crossref_results') else 0
-        crossref_due = bool(cr_rows) and (
-            time.time() >= s.get('next_crossref', 0) or refill_due
-        )
-        cr_jobs: list[tuple[str, str, str, int]] = []
-        if crossref_due and keys:
-            active_cr_agents = cr_agents if cr_agents else ['scout-arxiv']
-            if (not continuous) and len(active_cr_agents) > 1 and scout_workers <= 5:
-                active_cr_agents = active_cr_agents[:1]
+        def _run_crossref(name, agent):
             with self._lock:
-                cr_offsets = s.setdefault('crossref_offsets', {})
-                pos = int(s.get('crossref_keyword', 0))
-                max_cr_offset = cr_rows * max(1, int(cfg.get('history_pages', 5)))
-                for idx, ag_id in enumerate(active_cr_agents):
-                    kw = keys[(pos + idx) % len(keys)]
-                    off = int(cr_offsets.get(kw, 0))
-                    cr_offsets[kw] = (off + cr_rows) % max_cr_offset if max_cr_offset > cr_rows else 0
-                    step_name = 'crossref' if idx == 0 else f'crossref_{idx + 1}'
-                    cr_jobs.append((step_name, ag_id, kw, off))
-                s['crossref_keyword'] = (pos + len(active_cr_agents)) % len(keys)
+                offsets = s.setdefault('crossref_offsets', {})
+                pos = int(s.get('crossref_keyword', 0)) % len(keys)
+                kw = keys[pos]
+                off = int(offsets.get(kw, 0))
+                offsets[kw] = (off + cr_rows) % (cr_rows * max(1, cfg['history_pages']))
+                s['crossref_keyword'] = (pos + 1) % len(keys)
+            self.progress()
+            return self._scout_step(
+                name, lambda: ingest_crossref(self.store, downloads / 'crossref', kw, cr_rows,
+                                              **({'offset': off} if off else {})),
+                f"{kw} · 偏移 {off}" if off else kw, agent_id=agent,
+            )
 
-        cr_ok: list[bool] = [True] * max(1, len(cr_jobs))
+        if cfg.get('cn_sources_enabled', True) and due('next_cn'):
+            tasks['cn_sources'] = _run_cn_funds
+        if cfg.get('report_index'):
+            if now >= s.get('next_reports', 0):
+                tasks['eastmoney'] = _run_index
+            if due('next_reports') and cfg.get('eastmoney_api_enabled', True) and int(cfg.get('report_downloads', 0)) > 0:
+                tasks['eastmoney_api'] = partial(_run_eastmoney, 2)
+                if 'scout-eastmoney-2' in ids:
+                    tasks['eastmoney_api_2'] = partial(_run_eastmoney, 1)
+            if cfg.get('sina_reports_enabled', True) and int(cfg.get('report_downloads', 0)) > 0 and due('next_sina'):
+                tasks['sina_reports'] = _run_sina
+        if 'scout-cn-arxiv' in ids and cfg.get('cn_arxiv_enabled', True):
+            tasks['cn_arxiv'] = _run_cn_arxiv
+        if cfg.get('cn_academic_enabled', False):
+            academic = [sid for sid in ids if sid.startswith('scout-cn-acad-')][:12] or [em_agent]
+            if due('next_cn_acad'):
+                for idx, agent in enumerate(academic):
+                    journal = idx > 0 and idx == len(academic) - 1
+                    name = 'cn_academic' if idx == 0 else f'cn_academic_{idx + 1}'
+                    if journal:
+                        name = 'cn_journal'
+                    tasks[name] = partial(_run_academic, name, agent, journal)
+            if now >= s.get('next_snowball', 0):
+                tasks['cn_snowball'] = _run_snowball
+        if count and now >= s.get('rate_limited_until', 0):
+            tasks['arxiv'] = _run_arxiv
+        if cr_rows and keys and due('next_crossref'):
+            agents = [sid for sid in ids if sid.startswith('scout-crossref-')] or ['scout-arxiv']
+            if not continuous and self._effective_scouts <= 5:
+                agents = agents[:1]
+            for idx, agent in enumerate(agents):
+                name = 'crossref' if idx == 0 else f'crossref_{idx + 1}'
+                tasks[name] = partial(_run_crossref, name, agent)
+        catalog = PACKAGE_ROOT.parent / 'factor-flow-benchmark/datasets/literature_catalog.json'
+        if cfg.get('catalog', False) and catalog.exists():
+            tasks['catalog'] = partial(self._scout_step, 'catalog', lambda: ingest_catalog_seeds(
+                self.store, catalog, downloads / 'catalog'), agent_id=local)
+        return tasks
 
-        def _make_cr_task(idx: int, step_name: str, ag_id: str, kw: str, off: int):
-            def _run():
-                self.progress()
-                detail = f"{kw} · 偏移 {off}" if off else kw
-                cr_ok[idx] = self._scout_step(
-                    step_name,
-                    lambda: ingest_crossref(
-                        self.store, self.folder / 'downloads/crossref', kw, cr_rows, offset=off
-                    ) if off else ingest_crossref(
-                        self.store, self.folder / 'downloads/crossref', kw, cr_rows
-                    ),
-                    detail,
-                    agent_id=ag_id,
-                )
-            return _run
+    def collect(self):
+        self._apply_worker_split()
+        tasks = self._scout_tasks()
+        if len(tasks) == 1:
+            tasks['inbox']()
+            write(self.cursor, self.state)
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self._effective_scouts) as pool:
+            futures = {name: pool.submit(task) for name, task in tasks.items()}
+            outcomes = {name: future.result() for name, future in futures.items()}
+        now = time.time()
+        period = self.settings['search_hours'] * 3600
+        if 'cn_academic' in tasks:
+            self.state['next_cn_acad'] = now + period
+        if 'crossref' in tasks:
+            ok = all(ok for name, ok in outcomes.items() if name.startswith('crossref'))
+            self.state['next_crossref'] = now + (period if ok else self.retry_after)
+        self.state['next_search'] = now + (period if outcomes.get('arxiv', True) else self.retry_after)
+        self.state['min_next_search'] = now + 15.0
+        write(self.cursor, self.state)
 
-        tasks = [_run_local_assigned, _run_eastmoney, _run_arxiv] + [
-            _make_cr_task(i, sn, aid, kw, off) for i, (sn, aid, kw, off) in enumerate(cr_jobs)
-        ]
-        if scout_workers == 1:
-            for fn in tasks:
-                fn()
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tasks), scout_workers)) as pool:
-                futs = [pool.submit(fn) for fn in tasks]
-                for fut in concurrent.futures.as_completed(futs):
-                    fut.result()
-
-        with self._lock:
-            if crossref_due:
-                good_cr = all(cr_ok)
-                s['next_crossref'] = time.time() + (cfg['search_hours'] * 3600 if good_cr else self.retry_after)
-            ok_all = arxiv_ok_holder[0]
-            s['next_search'] = time.time() + (cfg['search_hours'] * 3600 if ok_all else self.retry_after)
-            s['min_next_search'] = time.time() + 15.0
-            write(self.cursor, s)
-
-    def cycle(self, limit):
+    def _prepare(self):
         self._reload_live_settings()
         self.retry_after = 600
         self.errors.clear()
@@ -472,12 +614,282 @@ class Scheduler:
         cfg = self.settings
         runner = self.runner
         runner.guard = Budget(runner, cfg)
+        if isinstance(runner.client, OpenAICompatClient):
+            runner.guard.output = min(runner.client.max_tokens_cap, MAX_COMPANY_CONTEXT_TOKENS)
         runner.retry_limit = cfg['retries']
         runner._stop_event.clear()
         runner._budget_tripped = False
+
+    def _produce(self, stop, deadline):
+        active = {}
+        due = {}
+        workers = self._effective_scouts
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix='scout')
+
+        def run(task):
+            with self._lock:
+                self.scout_active += 1
+            try:
+                self.progress()
+                task()
+            finally:
+                with self._lock:
+                    self.scout_active -= 1
+
+        try:
+            while not stop.is_set() and not self.runner.stop_file.exists():
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                for future, name in list(active.items()):
+                    if not future.done():
+                        continue
+                    del active[future]
+                    delay = 4 if name != 'inbox' else 2
+                    try:
+                        future.result()
+                    except InterruptedError:
+                        if stop.is_set() or self.runner.stop_file.exists():
+                            return
+                    except Exception as exc:
+                        delay = self.retry_after
+                        with self._lock:
+                            self.errors[name] = type(exc).__name__
+                    with self._lock:
+                        due[name] = max(time.time() + delay, self._cooldowns.get(name, 0))
+                        write(self.cursor, self.state)
+                if workers != self._effective_scouts:
+                    workers = self._effective_scouts
+                    pool.shutdown(wait=False)
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix='scout')
+                if len(active) < workers and self._pending() < self.settings['max_backlog']:
+                    tasks = self._scout_tasks(streaming=True)
+                    for name in sorted(tasks, key=lambda k: due.get(k, 0)):
+                        if len(active) >= workers or stop.is_set() or self.runner.stop_file.exists():
+                            break
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
+                        if name in active.values() or time.time() < due.get(name, 0):
+                            continue
+                        if self._pending() >= self.settings['max_backlog']:
+                            break
+                        active[pool.submit(run, tasks[name])] = name
+                if active:
+                    concurrent.futures.wait(active, timeout=0.5, return_when=concurrent.futures.FIRST_COMPLETED)
+                else:
+                    stop.wait(0.5)
+        except Exception as exc:
+            with self._lock:
+                self.errors['producer'] = str(exc)
+            stop.set()
+        finally:
+            pool.shutdown(wait=True)
+            if active:
+                concurrent.futures.wait(active)
+
+    def _budget_reason(self):
+        guard = self.runner.guard
+        reason = guard.reason
+        if reason and (reason not in guard.limits or guard.limits[reason] > 0):
+            return reason
+        if not any(limit > 0 for limit in guard.limits.values()):
+            return None
+        spent = usage(self.store)
+        return next((key for key, limit in guard.limits.items() if limit > 0 and spent[key] >= limit), None)
+
+    def run_concurrent(self, limit: int, interval: int, deadline: float | None = None,
+                       max_cycles: int = 0) -> int:
+        from .hooks import hook_export_outputs
+        from .report_gen import generate_all_reports
+
+        self._prepare()
+        self.store.reset_stale_processing()
+        self._dual_engine = True
+        runner = self.runner
+        stop = runner._stop_event
+        workers = runner.max_workers
+        run_id = f"run_{datetime.now():%Y%m%d_%H%M%S_%f}_daemon_w{workers}"
+        provider = runner.config.get('provider', {}).get('name', runner.client.model)
+        if isinstance(runner.client, MockLLMClient):
+            provider = 'mock'
+        started = time.monotonic()
+        stats = dict(run_id=run_id, articles_attempted=0, articles_done=0, articles_failed=0, articles_skipped=0,
+                     factors_accepted=0, records_blocked=0, operator_gaps_found=0,
+                     total_tokens=0, total_cost_rmb=0.0)
+        in_flight = {}
+        producer = threading.Thread(target=self._produce, args=(stop, deadline), daemon=True, name='producer')
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix='reader')
+        reason = self._budget_reason()
+        last_flush = started
+        completed = 0
+        idle_since = started
+        remaining = max_cycles * limit if max_cycles else None
+
+        def finish(future):
+            article, _ = in_flight.pop(future)
+            try:
+                result = future.result()
+            except Exception as exc:
+                self.store.update_article_status(article['article_id'], 'FAILED',
+                                                 error_msg=type(exc).__name__, inc_retry=True)
+                stats['worker_errors'] = stats.get('worker_errors', 0) + 1
+                stats['articles_failed'] += 1
+                return
+            if result['status'] == 'done':
+                stats['articles_done'] += 1
+            elif result['status'] == 'failed':
+                stats['articles_failed'] += 1
+            elif result['status'] == 'skipped':
+                stats['articles_skipped'] += 1
+            elif result['status'] == 'paused':
+                stop.set()
+            stats['factors_accepted'] += result.get('accepted', 0)
+            stats['records_blocked'] += result.get('blocked', 0)
+            stats['operator_gaps_found'] += result.get('gaps', 0)
+            stats['total_tokens'] += result.get('tokens', 0)
+            stats['total_cost_rmb'] += result.get('cost', 0.0)
+
+        def publish(phase, **extra):
+            with self._lock:
+                self.result['batch'] = dict(stats)
+            snapshot = self.status(phase, reader_active=len(in_flight), **extra)
+            with (self.folder / f'cycles-{datetime.now():%Y-%m}.jsonl').open('a', encoding='utf8') as log:
+                log.write(json.dumps(snapshot, ensure_ascii=False) + '\n')
+            return snapshot
+
+        def export():
+            hook_export_outputs(self.store, runner.output_dir)
+            daily(self.store, self.folder, self.settings['report_hour'], datetime.now())
+
+        self.store.start_run(run_id, 'daemon', provider, runner.client.model, workers)
+        ratio = float(self.settings.get('domestic_ratio', 0.9)) * 100
+        with suppress(OSError):
+            print(f"[{datetime.now():%H:%M:%S}] [双引擎启动] 找文章={self._effective_scouts} · 读论文={workers} · "
+                  f"模型={runner.client.model} · 国内配比={ratio:g}%", flush=True)
+        self.state['pending_export'] = True
+        write(self.cursor, self.state)
+        try:
+            if not reason and not runner.stop_file.exists() and (deadline is None or started < deadline):
+                producer.start()
+            while not reason and not stop.is_set() and not runner.stop_file.exists():
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    break
+                flush_due = completed >= 10 or now - last_flush >= 15
+                config_changed = False
+                if self.config_path:
+                    with suppress(OSError):
+                        config_changed = self.config_path.stat().st_mtime_ns != self._config_mtime
+                if flush_due or config_changed:
+                    self._reload_live_settings()
+                    if workers != runner.max_workers:
+                        workers = runner.max_workers
+                        pool.shutdown(wait=False)
+                        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix='reader')
+                if flush_due:
+                    export()
+                    snapshot = publish('idle')
+                    queue = snapshot['queue']
+                    ready = queue.get('READY', 0) + queue.get('PENDING', 0)
+                    with suppress(OSError):
+                        print(f"[{datetime.now():%H:%M:%S}] [运行中] 找文章 {snapshot['scout_active']}/{self._effective_scouts} · "
+                              f"读论文 {len(in_flight)}/{workers} | 本场完成 {stats['articles_done']} 失败 {stats['articles_failed']} "
+                              f"跳过 {stats['articles_skipped']} 入库 +{stats['factors_accepted']} | "
+                              f"队列 READY={ready} PROC={queue.get('PROCESSING', 0)}", flush=True)
+                    completed = 0
+                    last_flush = time.monotonic()
+                reason = self._budget_reason()
+                if reason or stop.is_set() or runner.stop_file.exists():
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                free_slots = workers - len(in_flight)
+                if remaining is not None:
+                    free_slots = min(free_slots, remaining)
+                if free_slots > 0:
+                    rows = self.store.claim_pending_articles(
+                        free_slots, include_failed=True, retry_limit=runner.retry_limit,
+                        domestic_ratio=float(self.settings.get('domestic_ratio', 0.9)),
+                    )
+                    busy = {slot for _, slot in in_flight.values()}
+                    slots = (i for i in range(1, workers + 1) if i not in busy)
+                    for article in rows:
+                        if stop.is_set() or runner.stop_file.exists():
+                            break
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
+                        slot = next(slots)
+                        future = pool.submit(runner._process_one, article, f'agent-{slot:02d}', run_id)
+                        in_flight[future] = (article, slot)
+                        stats['articles_attempted'] += 1
+                        if remaining is not None:
+                            remaining -= 1
+                if not self.result.get('batch'):
+                    publish('running')
+                timeout = 1.0 if deadline is None else min(1.0, max(0, deadline - time.monotonic()))
+                if in_flight:
+                    done, _ = concurrent.futures.wait(in_flight, timeout=timeout,
+                                                      return_when=concurrent.futures.FIRST_COMPLETED)
+                    for future in done:
+                        finish(future)
+                    completed += len(done)
+                    idle_since = time.monotonic()
+                elif remaining == 0:
+                    break
+                else:
+                    if remaining is not None and now - idle_since >= interval:
+                        remaining = max(0, remaining - limit)
+                        idle_since = now
+                        if not remaining:
+                            break
+                    stop.wait(min(timeout, 0.25))
+        finally:
+            interrupted = stop.is_set() or runner.stop_file.exists()
+            stop.set()
+            try:
+                pool.shutdown(wait=True)
+                for future in concurrent.futures.as_completed(list(in_flight)):
+                    with suppress(Exception):
+                        finish(future)
+                if producer.ident is not None:
+                    producer.join()
+            finally:
+                with suppress(Exception):
+                    self.store.reset_stale_processing()
+                self._dual_engine = False
+                with suppress(Exception):
+                    self.activity.clear_prefix('scout-')
+                    self.activity.clear_prefix('agent-')
+            reason = self._budget_reason() or reason
+            stats['wall_seconds'] = time.monotonic() - started
+            stats['budget_tripped'] = bool(reason)
+            stats['total_tokens'], stats['total_cost_rmb'] = self.store.get_total_spend(run_id)
+            self.store.finish_run(run_id, stats)
+            export()
+            self.state['pending_export'] = False
+            write(self.cursor, self.state)
+        if reason in ('missing_credential', 'usage_unavailable'):
+            phase = 'dsh_pause'
+        elif reason:
+            phase = 'daily_pause' if reason.startswith('daily') else 'budget_pause'
+        elif interrupted or runner.stop_file.exists():
+            phase = 'stopped'
+        else:
+            phase = 'completed'
+        if deadline is not None and time.monotonic() >= deadline:
+            generate_all_reports(self.store, runner.output_dir)
+        publish(phase, budget_reason=reason, pause_reason=reason, dual_engine=True, scout_active=0,
+                scout_workers=self._effective_scouts, reader_workers=workers)
+        with suppress(OSError):
+            print(f"[{datetime.now():%H:%M:%S}] [结束:{phase}] 本场完成 {stats['articles_done']} 篇，"
+                  f"入库 {stats['factors_accepted']} 因子，耗时 {stats['wall_seconds']:.1f}s", flush=True)
+        return 0
+
+    def cycle(self, limit):
+        self._prepare()
+        runner = self.runner
+        cfg = self.settings
         self.status('checking')
-        totals = usage(self.store)
-        reason = next((k for k,v in runner.guard.limits.items() if totals[k] >= v), None)
+        reason = self._budget_reason()
         if self.collect_only:
             self.collect()
             return self.status('degraded' if self.errors else 'collected')
@@ -497,7 +909,7 @@ class Scheduler:
                 self.state['pending_export'] = False
                 write(self.cursor, self.state)
                 self.result['batch'] = {k:v for k,v in batch.items() if k != 'exported'}
-                reason = runner.guard.reason or ('total' if batch['budget_tripped'] else None)
+                reason = self._budget_reason()
         if self.result.get('batch') and self.store.article_status_counts().get('FAILED'):
             self.errors['queue'] = 'Failed articles present; inspect runs/state.sqlite'
         daily(self.store, self.folder, cfg['report_hour'], datetime.now())
@@ -553,6 +965,8 @@ def serve(args, config):
         job.collect_only = args.collect_only
         duration_min = float(getattr(args, "duration_minutes", 0.0) or 0.0)
         deadline = (time.monotonic() + duration_min * 60.0) if duration_min > 0 else None
+        if not args.collect_only and args.max_cycles != 1 and not args.dsh:
+            return job.run_concurrent(limit, args.interval, deadline, args.max_cycles)
         cycle = 0
         while not (folder / 'STOP').exists():
             if deadline is not None and time.monotonic() >= deadline:

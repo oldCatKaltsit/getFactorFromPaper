@@ -36,9 +36,11 @@ from .activity import read_agent_events
 from .budget import usage
 from .db import StateStore
 from .hooks import hook_export_outputs
+from .llm_client import MAX_COMPANY_CONTEXT_TOKENS, context_token_limit
 from .report_gen import generate_all_reports
 from .runner import load_config
 from .scheduler import build_scout_ids, split_agent_pool
+from .source_policy import SOURCE_TYPE_WEIGHTS, evaluate_overseas_gate
 
 _PROC_LOCK = threading.Lock()
 
@@ -228,8 +230,26 @@ class ProcessManager:
     def tail_logs(self, max_lines: int = 80) -> str:
         if not self.log_path.is_file():
             return ""
-        text = self.log_path.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
+        with self.log_path.open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            start = max(0, size - 256 * 1024)
+            log.seek(start)
+            raw = log.read(size - start)
+        if start and b"\n" in raw:
+            raw = raw.partition(b"\n")[2]
+        lines = []
+        filtered = 0
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            if re.match(r"^MuPDF (?:error|warning):", line):
+                filtered += 1
+            elif line.strip():
+                lines.append(line)
+            elif lines and lines[-1]:
+                lines.append("")
+        if lines and not lines[-1]:
+            lines.pop()
+        if filtered and not lines:
+            return f"[日志过滤] 已自动屏蔽历史 {filtered} 条 PyMuPDF 字体兼容警告，等待新运行日志..."
         return "\n".join(lines[-max_lines:])
 
 
@@ -266,6 +286,20 @@ def _as_bool(val: Any, default: bool = False) -> bool:
     if s in ("0", "false", "no", "off", "n", ""):
         return False
     return default
+
+
+_SCHEDULER_SWITCHES = {
+    "cn_academic_enabled": True,
+    "cn_academic_require_pdf": True,
+    "cn_arxiv_enabled": True,
+    "sina_reports_enabled": True,
+    "eastmoney_api_enabled": True,
+    "strict_evidence": False,
+}
+_SCHEDULER_LIMITS = {
+    "overseas_burst_cap": (0, 50, 2),
+    "cn_max_per_site": (1, 30, 8),
+}
 
 
 def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
@@ -307,6 +341,9 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
             # 2026-12-21 meeting feedback: domestic:overseas article mix (default 9:1)
             "domestic_ratio": round(_clamp_float(scheduler.get("domestic_ratio", 0.9), 0.0, 1.0, 0.9), 4),
             "cn_sources_enabled": _as_bool(scheduler.get("cn_sources_enabled", True), True),
+            **{k: _as_bool(scheduler.get(k), default) for k, default in _SCHEDULER_SWITCHES.items()},
+            **{k: int(_clamp_float(scheduler.get(k), lo, hi, default))
+               for k, (lo, hi, default) in _SCHEDULER_LIMITS.items()},
             "academic_weight": round(_clamp_float(scheduler.get("academic_weight", 0.6), 0.1, 2.0, 0.6), 3),
         },
         "console_defaults": {
@@ -319,6 +356,10 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
         "provider_info": {
             "name": prov.get("name", "deepseek-api"),
             "model": prov.get("model", "deepseek-flash"),
+            "timeout_sec": int(prov.get("timeout_sec", 180)),
+            "max_context_tokens": context_token_limit(int(prov.get("max_context_tokens", MAX_COMPANY_CONTEXT_TOKENS))),
+            "max_tokens": int(prov.get("max_tokens", 8192)),
+            "max_tokens_cap": int(prov.get("max_tokens_cap", 16384)),
             "base_url": prov.get("base_url", "https://api.deepseek.com/v1"),
             "verify_ssl": bool(prov.get("verify_ssl", True)),
             "bypass_proxy": bool(prov.get("bypass_proxy", False)),
@@ -352,18 +393,24 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
             raise ValueError(f"字段 {name} 超出允许范围 [{lo}, {hi}]")
         return v
 
+    def _token_limit(val: Any, name: str) -> int:
+        value = _num(val, 0, 100_000_000_000, name)
+        if not value.is_integer() or 0 < value < 10000:
+            raise ValueError(f"字段 {name} 必须为 0（无上限）或 10000 至 100000000000 之间的整数")
+        return int(value)
+
     budget = data.setdefault("budget", {})
     if "max_cost_rmb" in b_in:
-        budget["max_cost_rmb"] = _num(b_in["max_cost_rmb"], 0.1, 10000.0, "max_cost_rmb")
+        budget["max_cost_rmb"] = _num(b_in["max_cost_rmb"], 0, 100000.0, "max_cost_rmb")
     if "max_total_tokens" in b_in:
-        budget["max_total_tokens"] = _num(b_in["max_total_tokens"], 10000, 10_000_000_000, "max_total_tokens", as_int=True)
+        budget["max_total_tokens"] = _token_limit(b_in["max_total_tokens"], "max_total_tokens")
 
     example_sched = json.loads(example_path.read_text(encoding="utf-8")).get("scheduler", {})
     sched = {**example_sched, **data.get("scheduler", {})}
     if "daily_rmb" in s_in:
-        sched["daily_rmb"] = _num(s_in["daily_rmb"], 0.1, 10000.0, "daily_rmb")
+        sched["daily_rmb"] = _num(s_in["daily_rmb"], 0, 100000.0, "daily_rmb")
     if "daily_tokens" in s_in:
-        sched["daily_tokens"] = _num(s_in["daily_tokens"], 10000, 10_000_000_000, "daily_tokens", as_int=True)
+        sched["daily_tokens"] = _token_limit(s_in["daily_tokens"], "daily_tokens")
     if "search_hours" in s_in:
         sched["search_hours"] = _num(s_in["search_hours"], 0.05, 168.0, "search_hours")
     if "search_results" in s_in:
@@ -390,6 +437,16 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         sched["domestic_ratio"] = round(float(_num(s_in["domestic_ratio"], 0.0, 1.0, "domestic_ratio")), 4)
     if "cn_sources_enabled" in s_in:
         sched["cn_sources_enabled"] = _as_bool(s_in["cn_sources_enabled"], True)
+    for key in _SCHEDULER_SWITCHES:
+        if key in s_in:
+            if not isinstance(s_in[key], bool):
+                raise ValueError(f"字段 {key} 必须为布尔值")
+            sched[key] = s_in[key]
+    for key, (lo, hi, _) in _SCHEDULER_LIMITS.items():
+        if key in s_in:
+            if type(s_in[key]) is not int or not lo <= s_in[key] <= hi:
+                raise ValueError(f"字段 {key} 必须为 [{lo}, {hi}] 范围内的整数")
+            sched[key] = s_in[key]
     if "academic_weight" in s_in:
         sched["academic_weight"] = round(float(_num(s_in["academic_weight"], 0.1, 2.0, "academic_weight")), 3)
     data["scheduler"] = sched
@@ -411,6 +468,16 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         cdef["duration_minutes"] = _num(c_in["duration_minutes"], 0.0, 10080.0, "duration_minutes")
 
     prov = data.setdefault("provider", {})
+    for key, lo, hi in (("timeout_sec", 15, 600), ("max_tokens", 1024, 65536), ("max_tokens_cap", 1024, 131072)):
+        if key in p_in:
+            if type(p_in[key]) is not int or not lo <= p_in[key] <= hi:
+                raise ValueError(f"字段 {key} 必须为 [{lo}, {hi}] 范围内的整数")
+            prov[key] = p_in[key]
+    if "max_tokens" in p_in or "max_tokens_cap" in p_in:
+        tokens = int(prov.get("max_tokens", 8192))
+        if not 1024 <= tokens <= 65536:
+            raise ValueError("字段 max_tokens 必须为 [1024, 65536] 范围内的整数")
+        prov["max_tokens_cap"] = min(131072, max(tokens, int(prov.get("max_tokens_cap", 16384))))
     if "base_url" in p_in:
         bu = str(p_in["base_url"] or "").strip()
         if bu:
@@ -490,6 +557,22 @@ def _recent_agent_calls(db_path: Path):
         return []
 
 
+def _agent_display_name(agent_id: str) -> str:
+    if agent_id.startswith("scout-cn-acad-"):
+        return "国内高校/顶刊 " + agent_id.removeprefix("scout-cn-acad-")
+    if agent_id.startswith("scout-crossref-"):
+        return "海外 Crossref " + agent_id.removeprefix("scout-crossref-")
+    return {
+        "scout-eastmoney": "东财研报",
+        "scout-eastmoney-2": "东财行业金工",
+        "scout-cn-arxiv": "arXiv 中国/A股",
+        "scout-sina": "新浪研报",
+        "scout-cn-fund": "国内私募/好买",
+        "scout-local": "本地投递/BibTeX",
+        "scout-arxiv": "海外 arXiv",
+    }.get(agent_id, agent_id)
+
+
 def collect_agent_activity(
     db_path,
     runs_dir,
@@ -499,9 +582,10 @@ def collect_agent_activity(
     active_articles=None,
     scout_workers=5,
     total_workers=50,
+    domestic_ratio=0.9,
 ):
     eff_scouts, eff_readers = split_agent_pool(total_workers, scout_workers)
-    scout_ids = build_scout_ids(eff_scouts)
+    scout_ids = build_scout_ids(eff_scouts, domestic_ratio)
     scout_set = set(scout_ids)
     reader_ids = [f"agent-{i:02d}" for i in range(1, eff_readers + 1)]
     ids = scout_ids + reader_ids
@@ -518,8 +602,16 @@ def collect_agent_activity(
             if key in counts:
                 live[key] = dict(item, agent_id=key)
             elif key.startswith("scout-"):
+                # A previous round can still be running after a ratio change.
+                # Reuse an idle slot so its live ID does not inflate the pool.
+                idle = next((sid for sid in reversed(scout_ids)
+                             if sid != "scout-arxiv" and sid not in agents and sid in scout_set), None)
+                if idle:
+                    scout_set.remove(idle)
+                    ids.remove(idle)
+                    del counts[idle]
                 counts[key] = 0
-                ids.insert(len(scout_ids), key)
+                ids.insert(len(scout_set), key)
                 scout_set.add(key)
                 live[key] = dict(item, agent_id=key)
             elif key in all_known_readers:
@@ -542,9 +634,6 @@ def collect_agent_activity(
                                  detail=article.get("source_kind"), url=article.get("url"),
                                  started_at=article.get("started_at"))
 
-    for item in live.values():
-        item["started_at"] = _activity_seconds(item.get("started_at")) or time.time()
-
     if file_status.get("phase") == "collecting" and not any(k in live for k in scout_set):
         pid = file_status.get("pid") or proc_info.get("pid")
         if _is_pid_alive(pid) or (not pid and proc_info.get("running")):
@@ -553,6 +642,10 @@ def collect_agent_activity(
                 stage="collecting", target="多源并发采集", detail="等待来源更新",
                 started_at=_activity_timestamp(file_status.get("updated")) or time.time(),
             )
+
+    for item in live.values():
+        item["started_at"] = _activity_seconds(item.get("started_at")) or time.time()
+        item["display_name"] = _agent_display_name(item["agent_id"])
 
     timeline = []
     completed = {}
@@ -584,12 +677,13 @@ def collect_agent_activity(
     timeline.sort(key=lambda event: _activity_timestamp(event["ts"]), reverse=True)
     for event in timeline:
         aid = event["agent_id"]
+        event["display_name"] = _agent_display_name(aid)
         if aid in counts:
             counts[aid] += 1
     roster = []
     for key in ids:
         role = "联网采集" if key in scout_set else "论文提取"
-        item = dict(agent_id=key, role=role, action="空闲待机")
+        item = dict(agent_id=key, display_name=_agent_display_name(key), role=role, action="空闲待机")
         item.update(live.get(key, {}))
         roster.append(dict(item, busy=key in live, completed_count=counts[key]))
     scouting_count = sum(1 for k in scout_set if k in live)
@@ -610,17 +704,9 @@ def collect_agent_activity(
 # ---------------------------------------------------------------------------
 VALID_FACTOR_COLORS: tuple[str, ...] = ("green", "yellow", "red")
 VALID_REGIONS: tuple[str, ...] = ("cn", "overseas")
-SOURCE_TYPE_KEYS: tuple[str, ...] = (
-    "private_fund", "industry_quant", "broker_research", "academic_paper", "conference",
-)
-_FALLBACK_SOURCE_WEIGHTS: dict[str, float] = {
-    "private_fund": 4.0,
-    "industry_quant": 3.5,
-    "broker_research": 3.2,
-    "academic_paper": 0.6,
-    "conference": 0.3,
-}
+SOURCE_TYPE_KEYS = tuple(SOURCE_TYPE_WEIGHTS)
 _CN_SOURCE_KINDS = frozenset((
+    "sina_report", "cn_openalex", "cn_journal", "cn_arxiv",
     "eastmoney_report", "cn_simuwang", "cn_howbuy", "cn_huanian", "cn_industry",
     "inbox_eastmoney", "inbox_fxbaogao", "inbox_hibor", "inbox_yanbaocool", "inbox_robo",
     "inbox_wind", "inbox_ths", "inbox_cninfo", "inbox_simuwang", "inbox_howbuy",
@@ -699,13 +785,15 @@ def _infer_article_source(
         source_type = "conference"
     elif not is_cn:
         source_type = "academic_paper"
+    elif sk in ("cn_openalex", "cn_journal", "cn_arxiv"):
+        source_type = "cn_academic"
     elif any(k in probe for k in ("simuwang", "huanian", "私募", "华年")):
         source_type = "private_fund"
     elif any(k in probe for k in ("howbuy", "好买", "industry")):
         source_type = "industry_quant"
     else:
         source_type = "broker_research"
-    weight = _FALLBACK_SOURCE_WEIGHTS.get(source_type, 1.0)
+    weight = SOURCE_TYPE_WEIGHTS.get(source_type, 1.0)
     if source_type == "conference" and is_cn:
         weight = 0.9
     return {"region": "cn" if is_cn else "overseas", "source_type": source_type, "priority_weight": weight}
@@ -752,11 +840,13 @@ def _pct_block(cn: int, overseas: int) -> dict[str, Any]:
 
 def _empty_region_stats() -> dict[str, Any]:
     return {
+        "today": _pct_block(0, 0),
         "all": _pct_block(0, 0),
         "done": _pct_block(0, 0),
         "pending": _pct_block(0, 0),
         "by_source_type": dict.fromkeys(SOURCE_TYPE_KEYS, 0),
         "by_source_kind": {},
+        "today_by_source_kind": {},
     }
 
 
@@ -764,19 +854,19 @@ def _normalize_region_stats(raw: Any) -> dict[str, Any]:
     out = _empty_region_stats()
     if not isinstance(raw, dict):
         return out
-    for scope in ("all", "done", "pending"):
+    for scope in ("today", "all", "done", "pending"):
         blk = raw.get(scope)
         if isinstance(blk, dict):
             try:
                 out[scope] = _pct_block(int(blk.get("cn") or 0), int(blk.get("overseas") or 0))
             except (TypeError, ValueError):
                 pass
-    for key in ("by_source_type", "by_source_kind"):
+    for key in ("by_source_type", "by_source_kind", "today_by_source_kind"):
         src = raw.get(key)
         if isinstance(src, dict):
             for k, v in src.items():
                 try:
-                    out[key][str(k)] = int(v or 0)
+                    out[key][str(k)] = max(0, int(v or 0))
                 except (TypeError, ValueError):
                     continue
     return out
@@ -788,11 +878,15 @@ def _region_stats_from_conn(conn: sqlite3.Connection) -> dict[str, Any]:
     cols = _table_columns(conn, "articles")
     if not cols:
         return out
-    tallies = {scope: {"cn": 0, "overseas": 0} for scope in ("all", "done", "pending")}
+    tallies = {scope: {"cn": 0, "overseas": 0} for scope in ("today", "all", "done", "pending")}
     by_type: dict[str, int] = out["by_source_type"]
     by_kind: dict[str, int] = out["by_source_kind"]
+    today_kinds = out["today_by_source_kind"]
+    today_sql = "date(created_at,'localtime')=date('now','localtime')" if "created_at" in cols else "0"
+    kind_sql = "COALESCE(source_kind, '')" if "source_kind" in cols else "''"
+    status_sql = "COALESCE(status, '')" if "status" in cols else "''"
 
-    def _add(region: str, source_type: Any, source_kind: Any, status: str, n: int) -> None:
+    def _add(region: str, source_type: Any, source_kind: Any, status: str, today: bool, n: int) -> None:
         reg = region if region in VALID_REGIONS else "overseas"
         tallies["all"][reg] += n
         if status in _DONE_STATUSES:
@@ -803,32 +897,61 @@ def _region_stats_from_conn(conn: sqlite3.Connection) -> dict[str, Any]:
         by_type[st] = by_type.get(st, 0) + n
         sk = str(source_kind or "unknown")
         by_kind[sk] = by_kind.get(sk, 0) + n
+        if today:
+            tallies["today"][reg] += n
+            today_kinds[sk] = today_kinds.get(sk, 0) + n
 
     try:
         if {"region", "source_type"} <= cols:
             rows = conn.execute(
-                """SELECT COALESCE(region, 'overseas'), COALESCE(source_type, 'academic_paper'),
-                          COALESCE(source_kind, ''), COALESCE(status, ''), COUNT(*)
-                   FROM articles GROUP BY 1, 2, 3, 4"""
+                f"""SELECT COALESCE(region, 'overseas'), COALESCE(source_type, 'academic_paper'),
+                           {kind_sql}, {status_sql}, {today_sql}, COUNT(*)
+                    FROM articles GROUP BY 1, 2, 3, 4, 5"""
             ).fetchall()
             for r in rows:
-                _add(str(r[0]), r[1], r[2], str(r[3]), int(r[4]))
+                _add(*r)
         else:
+            title = "COALESCE(title, '')" if "title" in cols else "''"
             inst = "COALESCE(institution, '')" if "institution" in cols else "''"
             url = "COALESCE(url, '')" if "url" in cols else "''"
             authors = "COALESCE(authors, '')" if "authors" in cols else "''"
             rows = conn.execute(
-                f"SELECT COALESCE(source_kind, ''), COALESCE(title, ''), {inst}, {url}, {authors}, "
-                f"COALESCE(status, '') FROM articles"
+                f"SELECT {kind_sql}, {title}, {inst}, {url}, {authors}, {status_sql}, {today_sql} FROM articles"
             ).fetchall()
             for r in rows:
                 info = _infer_article_source(str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]))
-                _add(info["region"], info["source_type"], r[0], str(r[5]), 1)
+                _add(info["region"], info["source_type"], r[0], str(r[5]), bool(r[6]), 1)
     except sqlite3.Error:
         return _empty_region_stats()
     for scope, t in tallies.items():
         out[scope] = _pct_block(t["cn"], t["overseas"])
     return out
+
+
+def _store_region_stats(store: StateStore) -> dict[str, Any]:
+    read_stats = getattr(store, "region_stats", None)
+    try:
+        raw = read_stats() if read_stats else None
+    except sqlite3.OperationalError:
+        raw = None
+    if isinstance(raw, dict) and "today" in raw and "today_by_source_kind" in raw:
+        return _normalize_region_stats(raw)
+    with store.transaction() as conn:
+        return _region_stats_from_conn(conn)
+
+
+def _region_snapshot(stats: dict[str, Any], scheduler: dict[str, Any]) -> dict[str, Any]:
+    today = stats["today"]
+    gate = evaluate_overseas_gate(
+        today["cn"], today["overseas"], scheduler["domestic_ratio"],
+        burst_cap=scheduler["overseas_burst_cap"],
+    )
+    return {
+        "region_stats": stats,
+        "target_domestic_ratio": scheduler["domestic_ratio"],
+        "overseas_gate": gate,
+        "overseas_throttled": not gate["allow_overseas"],
+    }
 
 
 def _normalize_color_counts(raw: Any) -> dict[str, int]:
@@ -1105,6 +1228,7 @@ def collect_status_snapshot(
     file_status = read_snapshot(runs_dir / "status.json")
     sched_cursor = read_snapshot(runs_dir / "schedule.json")
     region_stats = _empty_region_stats()
+    yield_stats: dict[str, Any] = {}
     factor_colors = _normalize_color_counts({})
     stop_exists = (runs_dir / "STOP").exists()
 
@@ -1137,7 +1261,14 @@ def collect_status_snapshot(
 
     if db_path.is_file():
         with StateStore(db_path) as store:
-            region_stats = _normalize_region_stats(store.region_stats())
+            region_stats = _store_region_stats(store)
+            try:
+                stats = store.yield_stats()
+                if isinstance(stats, dict):
+                    yield_stats = stats
+            except (AttributeError, TypeError, KeyError, sqlite3.Error):
+                # Older stores or schemas may not support yield metrics.
+                pass
             factor_colors = _normalize_color_counts(store.factor_color_counts())
             queue = store.article_status_counts()
             spend = usage(store)
@@ -1285,8 +1416,21 @@ def collect_status_snapshot(
 
     pool_total = int(proc_info.get("workers") or 0) if proc_info.get("running") else int(settings["console_defaults"]["workers"])
     pool_total = max(1, min(50, pool_total))
+    scouts, readers = split_agent_pool(pool_total, settings["scheduler"]["scout_workers"])
+
+    def status_count(key: str, default: int = 0) -> int:
+        try:
+            return max(0, int(file_status.get(key, default)))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
     return {
         "phase": file_status.get("phase", "idle"),
+        "dual_engine": bool(file_status.get("dual_engine", False)),
+        "scout_active": status_count("scout_active"),
+        "reader_active": status_count("reader_active"),
+        "scout_workers": status_count("scout_workers", scouts),
+        "reader_workers": status_count("reader_workers", readers),
         "updated": file_status.get("updated", ""),
         "errors": file_status.get("errors", {}),
         "budget_reason": file_status.get("budget_reason"),
@@ -1294,8 +1438,8 @@ def collect_status_snapshot(
         "stop_file_present": stop_exists,
         "search_cooldown_seconds": cooldown_left,
         "queue": queue,
-        "region_stats": region_stats,
-        "target_domestic_ratio": settings["scheduler"]["domestic_ratio"],
+        "yield_stats": yield_stats,
+        **_region_snapshot(region_stats, settings["scheduler"]),
         "factor_colors": factor_colors,
         "counts": counts,
         "spend": spend,
@@ -1306,6 +1450,7 @@ def collect_status_snapshot(
             db_path, runs_dir, file_status, proc_info,
             active_articles=active_articles,
             scout_workers=settings["scheduler"]["scout_workers"],
+            domestic_ratio=settings["scheduler"]["domestic_ratio"],
             total_workers=pool_total,
         ),
         "recent_articles": recent_articles,
@@ -1358,7 +1503,7 @@ INDEX_HTML = r"""<!doctype html>
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
     gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .brand h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.2px; }
   .badge {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
@@ -1369,6 +1514,9 @@ INDEX_HTML = r"""<!doctype html>
   .badge.run .dot { background: var(--accent); box-shadow: 0 0 0 3px rgba(59,130,246,.25); }
   .badge.warn .dot { background: var(--amber); }
   .badge.err .dot { background: var(--red); }
+  #dualEngineBadge[hidden] { display:none; }
+  #dualEngineBadge, #queuePills { font-variant-numeric:tabular-nums; }
+  #dualEngineBadge { color:#77d7ff; border-color:#215373; background:#102c42; }
 
   .actions { display: flex; flex-wrap: wrap; gap: 8px; }
   button {
@@ -1426,6 +1574,11 @@ INDEX_HTML = r"""<!doctype html>
     border: 1px solid var(--border); color: var(--muted); cursor: pointer;
   }
   .chip:hover { color: var(--text); border-color: var(--accent); }
+  .budget-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-bottom:10px; }
+  .budget-heading small { color:#cbd5e1; }
+  #btnAllUnlimited { color:#93c5fd; border-color:#386aa1; background:#142b46; font-weight:600; }
+  #btnAllUnlimited[aria-pressed=true] { color:#fcd68a; border-color:#a16b24; background:#392913; }
+  #btnAllUnlimited:hover { filter:brightness(1.2); }
   .divider { height: 1px; background: var(--border); margin: 14px 0; }
   .form-footer { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
   .toast {
@@ -1653,17 +1806,40 @@ INDEX_HTML = r"""<!doctype html>
   #libFilters { flex-basis:100%; }
   #libRegion { width:auto; font-size:12px; padding:4px 10px; border-radius:20px; }
   #regionRatioCard { margin-bottom:16px; font-size:13px; font-variant-numeric:tabular-nums; }
+  #ratioScopes { gap:4px; }
+  #ratioScopes button { padding:4px 8px; }
+  #overseasGate { margin-left:auto; }
+  #overseasGate .grade { padding:4px 10px; font-weight:600; cursor:help; }
   .ratio-grid { display:grid; grid-template-columns:1fr 1fr; gap:28px; }
   .ratio-grid label { margin:0; display:inline-flex; align-items:center; gap:6px; }
   #ratioForm { display:grid; gap:11px; border-left:1px solid var(--border); padding-left:24px; }
   #domestic_ratio { flex:1; min-width:100px; width:auto; padding:0; accent-color:#43d6a5; }
-  #academic_weight { width:72px; padding:5px; }
+  #ratioForm input[type=number] { width:66px; padding:5px; }
+  #ratioForm input[type=checkbox] { margin:0; accent-color:#34d399; }
+  #ratioForm label { color:#cbd5e1; }
+  .source-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(182px,1fr)); gap:10px; }
+  .tip-wrap {
+    display:inline-grid; place-items:center; width:17px; height:17px; border-radius:50%;
+    border:1px solid #64748b; background:#1e293b; color:#bfdbfe; font-weight:600; cursor:help;
+  }
+  .tip-pop {
+    position:fixed; z-index:900; pointer-events:none; visibility:hidden;
+    width:min(350px, calc(100vw - 32px)); padding:12px 14px; border-radius:9px;
+    background:#0f172a; color:#f1f5f9; border:1px solid #64748b; box-shadow:0 8px 28px #000a;
+    font:13px/1.7 var(--sans); text-align:left; white-space:normal; overflow-wrap:anywhere;
+  }
+  .strict-label:hover .tip-pop, .strict-label:focus-within .tip-pop { visibility:visible; }
+  .strict-label:hover .tip-wrap, .strict-label:focus-within .tip-wrap { border-color:#93c5fd; }
   #ratioForm button[type=submit] { margin-left:auto; }
   .ratio-track { position:relative; margin:34px 2px 14px; height:12px; border-radius:6px; background:#273241; }
   #cnFill { height:100%; border-radius:inherit; background:#34d399; transition:width .25s; }
   #ratioTick { position:absolute; top:-5px; bottom:-5px; width:2px; background:white; box-shadow:0 0 0 1px #101620; }
   #ratioTarget { position:absolute; bottom:21px; transform:translateX(-50%); color:#edf4ff; white-space:nowrap; font:12px var(--mono); }
-  #sourceMix { margin-top:12px; color:var(--muted); font-size:12px; }
+  #yieldStrip { display:grid; gap:5px; margin-top:12px; color:var(--muted); font-size:12px; }
+  #yieldStrip .cluster { gap:5px; }
+  #yieldStrip .metric-label { min-width:9em; }
+  #sourceMix, #todayChannels { margin-top:12px; gap:5px; color:#acbacb; font-size:12px; }
+  #todayChannels .weight { padding:1px 6px; color:#a7e8d7; }
   .toast.show { position:fixed; z-index:1200; right:18px; bottom:18px; max-width:90vw; pointer-events:none; }
   @media(max-width:980px) {
     .ratio-grid { grid-template-columns:1fr; gap:16px; }
@@ -1679,10 +1855,12 @@ INDEX_HTML = r"""<!doctype html>
     <div class="brand">
       <h1>getFactorFromPaper 控制台</h1>
       <span id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">加载中...</span></span>
+      <span id="dualEngineBadge" class="badge" hidden></span>
       <span id="procMeta" style="font-size:12px;color:var(--muted);font-family:var(--mono);"></span>
     </div>
     <div class="actions">
-      <button id="btnStart" class="primary" onclick="startRun()">▶ 保存并启动</button>
+      <button id="btnOneClick" class="primary" onclick="oneClickStart()" title="清除搜索冷却、保存当前配置并立即启动双引擎">🚀 一键启动</button>
+      <button id="btnStart" onclick="startRun()">▶ 保存并启动</button>
       <button id="btnStop" class="danger" onclick="stopRun()">■ 优雅暂停</button>
       <button onclick="openScoutModal()">🔍 找论文 Agent <span id="btnScoutCnt" style="font-family:var(--mono);opacity:.85;">(5)</span></button>
       <button onclick="openFactorLib('factors')">📚 查看因子库 <span id="btnLibCnt" style="font-family:var(--mono);opacity:.85;">(0)</span></button>
@@ -1789,12 +1967,14 @@ INDEX_HTML = r"""<!doctype html>
 
   <section class="card" id="regionRatioCard">
     <h2 class="sec-title cluster">
-      <span><span id="ratioTitle">国内 / 海外文章占比与 9:1 配比</span></span>
+      <span id="ratioTitle">国内 / 海外文章占比与 9:1 配比</span>
       <span class="cluster" id="ratioScopes">
-        <button class="cat-chip active" data-scope="all">全部文献</button>
+        <button class="cat-chip active" data-scope="today">今日新增</button>
+        <button class="cat-chip" data-scope="all">全部文献</button>
         <button class="cat-chip" data-scope="done">已完成</button>
         <button class="cat-chip" data-scope="pending">排队待读</button>
       </span>
+      <span id="overseasGate" role="status">正在读取海外配额</span>
     </h2>
     <div class="ratio-grid">
       <div>
@@ -1805,7 +1985,25 @@ INDEX_HTML = r"""<!doctype html>
           <strong class="region cn" id="cnCount"></strong>
           <strong class="region overseas" id="overseasCount"></strong>
         </div>
+        <div id="yieldStrip">
+          <div class="cluster">
+            <span class="metric-label">文章读取失败率</span>
+            <span class="grade" id="failAll">全库 —</span>
+            <span class="grade" id="failRecent">近 30 分钟 —</span>
+          </div>
+          <div class="cluster">
+            <span class="metric-label" id="yieldScope">今日因子 / 篇</span>
+            <span class="region cn" id="cnYield">国内 —</span> vs
+            <span class="region overseas" id="overseasYield">海外 —</span>
+          </div>
+          <div class="cluster">
+            <span class="metric-label">近 30 分钟产出</span>
+            <span class="region cn" id="cnRate">国内 —</span>
+            <span class="region overseas" id="overseasRate">海外 —</span>
+          </div>
+        </div>
         <div id="sourceMix" class="cluster"></div>
+        <div id="todayChannels" class="cluster"></div>
       </div>
       <form id="ratioForm">
         <div class="cluster" id="ratioPresets">
@@ -1818,10 +2016,20 @@ INDEX_HTML = r"""<!doctype html>
           <input type="range" id="domestic_ratio" min="0" max="100" step="0.01" value="90" aria-label="国内目标占比">
           <output for="domestic_ratio" id="ratioPreview"></output>
         </div>
-        <label><input type="checkbox" id="cn_sources_enabled" checked>开启国内金工与私募源 (私募排排网/好买/华年)</label>
+        <div class="source-options">
+          <label title="私募排排网、好买、华年"><input type="checkbox" id="cn_sources_enabled" checked>国内金工与私募</label>
+          <label><input type="checkbox" id="cn_academic_enabled" checked>国内高校/顶刊 (OpenAlex)</label>
+          <label><input type="checkbox" id="cn_academic_require_pdf" checked>仅收 OA 全文 PDF</label>
+          <label><input type="checkbox" id="cn_arxiv_enabled" checked>arXiv 中国/A股全文</label>
+          <label><input type="checkbox" id="sina_reports_enabled" checked>新浪公开研报</label>
+          <label class="strict-label"><input type="checkbox" id="strict_evidence" aria-describedby="strictTip">双核验严格模式
+            <span class="tip-wrap" tabindex="0" aria-describedby="strictTip" onclick="event.preventDefault();event.stopPropagation();">?<span class="tip-pop" role="tooltip" id="strictTip">开启后需同时满足「原文定义/公式命中 + 原文实证指标（IC/Rank IC/多空收益）配对通过 + 原件 SHA256 一致」才标为“已核验”（更严格，入绿灯门槛更高）；关闭时，原文定义命中且无冲突指标即可通过。</span></span>
+          </label>
+        </div>
         <div class="cluster">
-          <label>高校/会议降权系数 <input id="academic_weight" type="number" min="0.1" max="2" step="any" value="0.6" required></label>
-          <button type="submit" class="primary" id="applyRatio">应用配比</button>
+          <label title="0 表示仅收集线索">东财研报每轮下载 <input id="report_downloads" type="number" step="1" min="0" max="50" required></label>
+          <label>海外学术/会议权重 <input id="academic_weight" type="number" min="0.1" max="2" step="any" value="0.6" required></label>
+          <button type="submit" class="primary" id="applyRatio">保存并应用</button>
         </div>
       </form>
     </div>
@@ -1832,15 +2040,19 @@ INDEX_HTML = r"""<!doctype html>
     <div class="card">
       <h2 class="sec-title"><span>参数与额度配置</span><span id="providerHint" style="font-size:11px;color:var(--muted);font-weight:400;"></span></h2>
 
+      <div class="budget-heading">
+        <small id="limitHint">各项单独设置，0 = 无上限</small>
+        <button type="button" id="btnAllUnlimited" onclick="toggleAllUnlimited()" aria-pressed="false" disabled>🔓 一键全部解限（无上限）</button>
+      </div>
       <div class="form-group">
         <div class="form-row">
           <div>
             <label for="daily_rmb">每日费用上限 (RMB)</label>
-            <input id="daily_rmb" type="number" step="1" min="0.1" max="10000" />
+            <input id="daily_rmb" type="number" step="any" min="0" max="100000" aria-describedby="limitHint" required />
           </div>
           <div>
             <label for="max_cost_rmb">累计费用上限 (RMB)</label>
-            <input id="max_cost_rmb" type="number" step="1" min="0.1" max="10000" />
+            <input id="max_cost_rmb" type="number" step="any" min="0" max="100000" aria-describedby="limitHint" required />
           </div>
         </div>
         <div class="presets">
@@ -1848,6 +2060,7 @@ INDEX_HTML = r"""<!doctype html>
           <span class="chip" onclick="setBudgetPreset(50)">预算 ¥50</span>
           <span class="chip" onclick="setBudgetPreset(100)">预算 ¥100</span>
           <span class="chip" onclick="setBudgetPreset(200)">预算 ¥200</span>
+          <button type="button" class="chip" onclick="setRmbUnlimited()">🔓 费用无上限</button>
         </div>
       </div>
 
@@ -1855,12 +2068,18 @@ INDEX_HTML = r"""<!doctype html>
         <div class="form-row">
           <div>
             <label for="daily_tokens">每日 Token 上限</label>
-            <input id="daily_tokens" type="number" step="1000000" min="10000" />
+            <input id="daily_tokens" type="number" step="1" min="0" max="100000000000" aria-describedby="limitHint" required />
           </div>
           <div>
             <label for="max_total_tokens">累计 Token 上限</label>
-            <input id="max_total_tokens" type="number" step="1000000" min="10000" />
+            <input id="max_total_tokens" type="number" step="1" min="0" max="100000000000" aria-describedby="limitHint" required />
           </div>
+        </div>
+        <div class="presets">
+          <button type="button" class="chip" onclick="setTokenPreset(10000000)">10M</button>
+          <button type="button" class="chip" onclick="setTokenPreset(50000000)">50M</button>
+          <button type="button" class="chip" onclick="setTokenPreset(200000000)">200M</button>
+          <button type="button" class="chip" onclick="setTokenUnlimited()">🔓 Token 无上限</button>
         </div>
       </div>
 
@@ -1906,6 +2125,17 @@ INDEX_HTML = r"""<!doctype html>
             <input id="model_name" type="text" placeholder="deepseek-flash" />
           </div>
         </div>
+        <div class="form-row" style="margin-top:8px;">
+          <div>
+            <label for="provider_timeout_sec">单次超时 (秒)</label>
+            <input id="provider_timeout_sec" type="number" min="15" max="600" step="1" value="180" required />
+          </div>
+          <div>
+            <label for="provider_max_tokens">单次最大输出 (max_tokens)</label>
+            <input id="provider_max_tokens" type="number" min="1024" max="65536" step="1" value="8192" required />
+          </div>
+        </div>
+        <div style="margin-top:4px;font-size:11px;color:var(--muted);">本地上限 512k (1M 压测易 OOM)，建议单次输出 8192–16384、超时 180s</div>
         <div class="presets">
           <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-flash', true, false)">官方 DeepSeek Flash (1214)</span>
           <span class="chip" onclick="setProviderPreset('https://api.deepseek.com/v1', 'deepseek-chat', true, false)">官方 deepseek-chat</span>
@@ -1968,22 +2198,14 @@ INDEX_HTML = r"""<!doctype html>
       </div>
 
       <div class="form-group">
-        <div class="form-row">
-          <div>
-            <label for="report_downloads">东财研报每轮自动下载数 (0=仅线索)</label>
-            <input id="report_downloads" type="number" step="1" min="0" max="50" />
-          </div>
-          <div>
-            <label for="report_hour">每日自动日报时刻 (0-23时)</label>
-            <input id="report_hour" type="number" step="1" min="0" max="23" />
-          </div>
-        </div>
+        <label for="report_hour">每日自动日报时刻 (0-23时)</label>
+        <input id="report_hour" type="number" step="1" min="0" max="23" />
       </div>
 
       <div class="form-group">
         <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;">
           <input id="continuous_search" type="checkbox" />
-          <span>🔥 空队列不间断续搜（队列读完后不等冷却，5路采集 Agent 自动翻页续搜，遇429自动退避）</span>
+          <span>🔥 空队列不间断续搜（队列读完后自动翻页，海外采集仍受配额限制）</span>
         </label>
       </div>
 
@@ -2108,7 +2330,7 @@ INDEX_HTML = r"""<!doctype html>
         <div id="scoutAllocSummary" style="font-size:12.5px;color:var(--text);font-weight:600;margin-bottom:8px;"></div>
         <div id="scoutAllocChips" class="pill-row"></div>
         <div style="margin-top:10px;font-size:11.5px;color:var(--muted);line-height:1.5;">
-          说明：总 Agent 池始终严格等于左侧设定的「并发 Worker 数」（例如 <strong>50</strong> 个）。从中划出 <strong>X</strong> 个专门负责找文章，剩余 <strong>50 - X</strong> 个专门负责读论文扒因子（两者之和固定为总并发池，不会超出）。arXiv 固定 1 路防 429，其余找论文名额分给 Crossref 多关键词并发与东财/本地。运行中修改后<strong>下轮自动热生效</strong>。
+          采集与阅读共用并发池。采集名额按已保存的国内目标占比分配，海外达到今日配额后暂停抓取。运行中修改后<strong>下轮自动生效</strong>。
         </div>
       </div>
       <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;margin-bottom:14px;">
@@ -2203,6 +2425,22 @@ INDEX_HTML = r"""<!doctype html>
 
 <script>
 const $ = (id) => document.getElementById(id);
+const strictLabel = $('strict_evidence').closest('label');
+function positionStrictTip() {
+  if (!strictLabel.matches(':hover, :focus-within')) return;
+  const icon = strictLabel.querySelector('.tip-wrap').getBoundingClientRect();
+  const tip = $('strictTip');
+  const left = Math.min(icon.right - tip.offsetWidth, document.documentElement.clientWidth - tip.offsetWidth - 12);
+  const below = icon.bottom + 8;
+  const top = below + tip.offsetHeight <= window.innerHeight - 12 ? below : icon.top - tip.offsetHeight - 8;
+  tip.style.left = Math.max(12, left) + 'px';
+  tip.style.top = Math.max(12, top) + 'px';
+}
+strictLabel.addEventListener('mouseenter', positionStrictTip);
+strictLabel.addEventListener('focusin', positionStrictTip);
+window.addEventListener('resize', positionStrictTip);
+window.addEventListener('scroll', positionStrictTip, {passive:true});
+
 const fmtNum = (n) => Number(n || 0).toLocaleString('en-US');
 const fmtTokM = (n) => {
   const v = Number(n || 0);
@@ -2276,16 +2514,7 @@ function tickAgents() {
 
 let scoutWorkersConfigured = 5;
 
-function buildScoutIdsPreview(n) {
-  const k = Math.max(1, Math.min(20, Math.round(Number(n) || 5)));
-  if (k === 1) return ['scout-arxiv'];
-  if (k === 2) return ['scout-arxiv', 'scout-crossref-1'];
-  if (k === 3) return ['scout-arxiv', 'scout-crossref-1', 'scout-eastmoney'];
-  if (k === 4) return ['scout-arxiv', 'scout-crossref-1', 'scout-crossref-2', 'scout-eastmoney'];
-  const out = ['scout-arxiv', 'scout-eastmoney', 'scout-local'];
-  for (let i = 1; i <= k - 3; i++) out.push(`scout-crossref-${i}`);
-  return out;
-}
+let scoutPlans = {};
 
 function currentPoolTotal() {
   const proc = (lastStatus && lastStatus.process) || {};
@@ -2318,18 +2547,21 @@ function syncScoutPreview(val) {
   $('splitReaderLabel').textContent = sp.total === 1 ? '读论文 1 个（与找论文串行复用）' : `读论文扒因子 ${sp.readers} 个`;
   $('splitTotalLabel').textContent = `总池 ${sp.total} 个 Agent`;
 
-  const ids = buildScoutIdsPreview(sp.scouts);
-  const crCnt = ids.filter(x => x.startsWith('scout-crossref-')).length;
-  const hasEm = ids.includes('scout-eastmoney') ? 1 : 0;
-  const hasLoc = ids.includes('scout-local') ? 1 : 0;
-  $('scoutAllocSummary').textContent = `找论文分工：1×arXiv${hasEm ? ' + 1×东财研报' : ''}${hasLoc ? ' + 1×本地/BibTeX' : ''}${crCnt ? ` + ${crCnt}×Crossref并发` : ''}（剩余 ${sp.readers} 个专门读论文扒因子）`;
-  $('scoutAllocChips').innerHTML = ids.map(id => `<span class="pill" style="color:#7dd3fc;border-color:rgba(56,189,248,.4);">${escHtml(id)}</span>`).join('');
+  const plan = scoutPlans[sp.scouts] || {};
+  $('scoutAllocSummary').innerHTML = escHtml(`采集通道分配（共 ${sp.scouts} 个名额）`);
+  $('scoutAllocChips').innerHTML = Object.entries(plan).map(([id, name]) =>
+    `<span class="pill" title="${escHtml(id)}" style="color:#7dd3fc;border-color:rgba(56,189,248,.4);">${escHtml(name)}</span>`).join('');
 }
 
-function openScoutModal() {
+async function openScoutModal() {
+  scoutPlans = {};
   syncScoutPreview(scoutWorkersConfigured);
   $('scoutModalContinuous').checked = !!$('continuous_search').checked;
   $('scoutModal').classList.add('open');
+  try {
+    scoutPlans = await api('/api/agents?scout_preview=1');
+    syncScoutPreview($('scoutRange').value);
+  } catch (err) { showToast(err.message, false); }
 }
 
 function closeScoutModal() {
@@ -2382,7 +2614,7 @@ function renderAgents(data) {
     const state = !a.busy ? '' : isScout(a.agent_id) ? ' scouting' : ' reading';
     return `<button class="agent-chip${escHtml(state)}" data-agent="${escHtml(a.agent_id)}"
       aria-pressed="${escHtml(a.agent_id === selectedAgent)}">
-      <b>● ${escHtml(a.agent_id)}</b> ${a.busy ? timer(a) : ''}
+      <b title="${escHtml(a.agent_id)}">● ${escHtml(a.display_name || a.agent_id)}</b> ${a.busy ? timer(a) : ''}
       <br>${escHtml(a.action)} · ${escHtml(a.busy ? a.stage : '近期 ' + a.completed_count + ' 次')}
     </button>`;
   }).join('') || '<span>当前没有忙碌的 Agent</span>';
@@ -2395,7 +2627,7 @@ function renderAgents(data) {
     const details = [a.detail];
     if (!ongoing) details.push(a.status, (a.tokens || 0) + ' tokens', a.duration_s + 's');
     return `<div class="agent-event">
-      <strong>${time}</strong> · ${escHtml(a.agent_id)}
+      <strong>${time}</strong> · <span title="${escHtml(a.agent_id)}">${escHtml(a.display_name || a.agent_id)}</span>
       <span class="pill">${escHtml(a.role)} · ${escHtml(a.action)}</span> ${escHtml(a.stage)}
       <div>${link}</div><small>${escHtml(details.filter(Boolean).join(' · '))}</small>
     </div>`;
@@ -2494,7 +2726,7 @@ function renderArticlesPanel(st) {
     if (!active.length) {
       let msg = '当前没有正在读取的论文。';
       if (proc.running && phase === 'collecting') {
-        msg = '🔍 正在联网采集 arXiv / Crossref / 研报新论文，下载完成后将自动分配给并发 Agent 阅读...';
+        msg = '🔍 正在采集研报和论文，下载完成后将自动分配给 Agent 阅读…';
       } else if (next.length > 0) {
         msg = `当前批次间隙，队列中已有 ${next.length} 篇论文待读（点击上方「排队待读」可查看）。`;
       } else if (recent.length > 0) {
@@ -2583,35 +2815,81 @@ function renderArticlesPanel(st) {
 }
 
 const sourceLabels = {
-  private_fund: '私募/华年', industry_quant: '好买/国内金工', broker_research: '券商研报',
-  academic_paper: '高校论文(降权)', conference: '会议研讨会(降权)'
+  private_fund: '私募/华年', industry_quant: '好买/金工', broker_research: '券商研报',
+  cn_academic: '国内高校', academic_paper: '海外学术(降权)', conference: '会议研讨会(降权)'
 };
 const grades = {
   green: ['🟢', '绿', '高价值'], yellow: ['🟡', '黄', '待复核'], red: ['🔴', '红', '低适配/风险']
 };
-let ratioScope = 'all';
+let ratioScope = 'today';
 
 function httpLink(url) {
   if (typeof url !== 'string' || !/^https?:[/][/]/i.test(url)) return false;
   try { return !!new URL(url).hostname; } catch { return false; }
 }
 
+function renderTodayChannels(kinds = {}) {
+  const counts = [
+    ['东财研报', kinds.eastmoney_report],
+    ['新浪研报', kinds.sina_report],
+    ['国内高校', kinds.cn_openalex],
+    ['国内顶刊', kinds.cn_journal],
+    ['私募/好买', ['cn_howbuy', 'cn_simuwang', 'cn_huanian'].reduce((n, k) => n + Number(kinds[k] || 0), 0)],
+    ['本地投递', Object.keys(kinds).filter(k => k.startsWith('inbox')).reduce((n, k) => n + Number(kinds[k] || 0), 0)]
+  ];
+  $('todayChannels').innerHTML = '今日各国内通道产出 ' + counts.map(([label, count]) =>
+    `<span class="weight">${escHtml(label)} · ${escHtml(count || 0)}</span>`).join('');
+}
+
+function renderFailRate(id, label, rate) {
+  const pill = $(id);
+  const valid = Number.isFinite(rate) && rate >= 0 && rate <= 1;
+  const grade = !valid ? '' : rate <= 0.001 ? 'green' : rate > 0.01 ? 'red' : 'yellow';
+  const note = grade === 'green' ? ' 达标' : grade === 'red' ? ' 警示' : '';
+  pill.className = 'grade ' + grade;
+  pill.textContent = label + ' ' + (valid ? (rate * 100).toFixed(2) + '%' + note : '—');
+}
+
+function renderYield(stats) {
+  const recent = stats?.recent_30m;
+  renderFailRate('failAll', '全库', stats?.all?.fail_rate);
+  renderFailRate('failRecent', '近 30 分钟', recent?.recent_fail_rate);
+
+  const today = ratioScope === 'today';
+  const scope = today ? stats?.today : stats;
+  $('yieldScope').textContent = today ? '今日因子 / 篇' : '全库因子 / 篇';
+  const fixed = value => Number.isFinite(value) ? value.toFixed(2) : '—';
+  for (const [region, label] of [['cn', '国内'], ['overseas', '海外']]) {
+    const perArticle = scope?.[region]?.factors_per_article;
+    const perMin = recent?.[region + '_factors_per_min'];
+    const count = recent?.[region + '_factors'];
+    $(region + 'Yield').textContent = `${label} ${fixed(perArticle)}`;
+    $(region + 'Rate').textContent = `${label} ${fixed(perMin)}/min (${Number.isFinite(count) ? fmtNum(count) : '—'}条)`;
+  }
+}
+
 function renderRatio(st) {
   if (!st) return;
+  renderYield(st.yield_stats);
   const stats = st.region_stats;
+  if (!stats || !stats[ratioScope]) return;
   const block = stats[ratioScope];
   const pct = Number((st.target_domestic_ratio * 100).toFixed(2));
   const ratio = pct % 10 === 0 ? (pct / 10) + ':' + (10 - pct / 10) : pct + '% 国内';
-  $('ratioTitle').textContent = '国内 / 海外文章占比与 ' + ratio + ' 配比';
+  $('ratioTitle').innerHTML = '国内 / 海外文章占比与 ' + escHtml(ratio) + ' 配比';
+  const throttled = st.overseas_throttled;
+  const reason = st.overseas_gate?.reason || '';
+  $('overseasGate').innerHTML = `<span class="grade ${throttled ? 'yellow' : 'green'}" title="${escHtml(reason)}">${throttled ? '🟠 海外已节流' : '🟢 海外配额正常'}</span>`;
   $('ratioTick').style.left = pct + '%';
   $('ratioTarget').style.left = 'clamp(64px,' + pct + '%,100% - 64px)';
-  $('ratioTarget').textContent = '目标 ' + ratio;
+  $('ratioTarget').innerHTML = '目标 ' + escHtml(ratio);
   $('cnFill').style.width = block.cn_pct + '%';
   $('ratioTrack').style.background = block.total ? '#38bdf8' : '';
-  $('cnCount').textContent = '国内 ' + block.cn + ' 篇 (' + block.cn_pct + '%)';
-  $('overseasCount').textContent = '海外 ' + block.overseas + ' 篇 (' + block.overseas_pct + '%)';
+  $('cnCount').innerHTML = escHtml(`国内 ${block.cn} 篇 (${block.cn_pct}%)`);
+  $('overseasCount').innerHTML = escHtml(`海外 ${block.overseas} 篇 (${block.overseas_pct}%)`);
   $('sourceMix').innerHTML = '全库来源 ' + Object.entries(sourceLabels).map(([key,label]) =>
     `<span class="weight">${escHtml(label)} · ${escHtml(stats.by_source_type[key] || 0)}</span>`).join('');
+  renderTodayChannels(stats.today_by_source_kind);
   for (const b of $('ratioScopes').children) {
     b.classList.toggle('active', b.dataset.scope === ratioScope);
     b.setAttribute('aria-pressed', b.dataset.scope === ratioScope);
@@ -2633,17 +2911,30 @@ $('ratioPresets').onclick = e => {
   if (e.target.dataset.pct) previewRatio(e.target.dataset.pct);
 };
 $('domestic_ratio').oninput = e => previewRatio(e.target.value);
-$('ratioForm').onsubmit = async e => {
-  e.preventDefault();
-  const scheduler = {
+function ratioSettings() {
+  // An unchanged value in an older tab must not overwrite a newer download limit.
+  const downloads = $('report_downloads');
+  return {
     domestic_ratio: Number($('domestic_ratio').value) / 100,
     cn_sources_enabled: $('cn_sources_enabled').checked,
+    cn_academic_enabled: $('cn_academic_enabled').checked,
+    cn_academic_require_pdf: $('cn_academic_require_pdf').checked,
+    cn_arxiv_enabled: $('cn_arxiv_enabled').checked,
+    sina_reports_enabled: $('sina_reports_enabled').checked,
+    strict_evidence: $('strict_evidence').checked,
+    ...(downloads.value !== downloads.defaultValue && downloads.value !== ''
+      ? {report_downloads: Number(downloads.value)} : {}),
     academic_weight: Number($('academic_weight').value)
   };
+}
+$('ratioForm').onsubmit = async e => {
+  e.preventDefault();
+  const scheduler = ratioSettings();
   $('applyRatio').disabled = true;
   try {
     await api('/api/config', {method:'POST', body:JSON.stringify({scheduler})});
-    showToast('配比与来源设置已生效');
+    if (scheduler.report_downloads != null) $('report_downloads').defaultValue = scheduler.report_downloads;
+    showToast('配比、采集与核验设置已保存，下轮调度生效');
     await refreshStatus();
   } catch (err) { showToast(err.message, false); }
   finally { $('applyRatio').disabled = false; }
@@ -2996,20 +3287,30 @@ function renderTimeGauge(st) {
   $('workerDots').innerHTML = html;
 }
 
+function formatRmbUsage(used, limit) {
+  const cap = limit > 0 ? '¥' + Number(limit) : '∞ 无上限';
+  return `¥${Number(used || 0).toFixed(3)} / ${cap}`;
+}
+
+function formatTokenUsage(used, limit) {
+  return `${fmtTokM(used)} / ${limit > 0 ? fmtTokM(limit) : '∞ 无上限'}`;
+}
+
 function renderTokenGauge(st) {
   const bd = (st.token_breakdown && st.token_breakdown[tokScope]) || { prompt_miss: 0, cached: 0, completion: 0, total: 0 };
   const lim = st.limits || {};
   const sp = st.spend || {};
-  const tokLimit = tokScope === 'today' ? Number(lim.daily_tokens || 1) : Number(lim.max_total_tokens || 1);
+  const tokLimit = Number(tokScope === 'today' ? lim.daily_tokens : lim.max_total_tokens);
   const rmbUsed = tokScope === 'today' ? Number(sp.daily_rmb || 0) : Number(sp.rmb || 0);
-  const rmbLimit = tokScope === 'today' ? Number(lim.daily_rmb || 1) : Number(lim.max_cost_rmb || 1);
+  const rmbLimit = Number(tokScope === 'today' ? lim.daily_rmb : lim.max_cost_rmb);
 
   const used = Math.max(0, Number(bd.total || 0));
   const quotaPct = tokLimit > 0 ? Math.min(100, (used / tokLimit) * 100) : 0;
-  $('tokWindowHeadline').textContent = `${fmtTokM(used)} / ${fmtTokM(tokLimit)} (${quotaPct.toFixed(2)}%)`;
+  $('tokWindowHeadline').textContent = formatTokenUsage(used, tokLimit) +
+    (tokLimit > 0 ? ` (${quotaPct.toFixed(2)}%)` : '');
 
   const isRunning = !!(st.process && st.process.running);
-  $('tokQuotaTrack').classList.toggle('active', isRunning);
+  $('tokQuotaTrack').classList.toggle('active', isRunning && tokLimit > 0);
   $('tokCompTrack').classList.toggle('active', isRunning);
 
   // Track 1: true-to-scale occupancy against budget cap
@@ -3036,7 +3337,7 @@ function renderTokenGauge(st) {
   $('lgMiss').textContent = `Input未缓存 ${fmtTokM(bd.prompt_miss)} (${cMiss.toFixed(0)}%)`;
   $('lgHit').textContent = `缓存命中 ${fmtTokM(bd.cached)} (命中率${cacheRate}%)`;
   $('lgOut').textContent = `Output ${fmtTokM(bd.completion)} (${cOut.toFixed(0)}%)`;
-  $('lgCost').textContent = `¥${rmbUsed.toFixed(4)} / ¥${rmbLimit.toFixed(0)}`;
+  $('lgCost').textContent = formatRmbUsage(rmbUsed, rmbLimit);
 }
 
 function showToast(msg, ok = true) {
@@ -3049,10 +3350,57 @@ function showToast(msg, ok = true) {
 
 function setBudgetPreset(rmb) {
   $('daily_rmb').value = rmb;
-  $('max_cost_rmb').value = Math.max(rmb, Number($('max_cost_rmb').value || 0));
-  const toks = Math.round(rmb * 600000);
-  $('daily_tokens').value = toks;
-  $('max_total_tokens').value = Math.max(toks, Number($('max_total_tokens').value || 0));
+  const total = Number($('max_cost_rmb').value);
+  $('max_cost_rmb').value = total > 0 ? Math.max(rmb, total) : rmb;
+}
+
+function setRmbUnlimited() {
+  $('daily_rmb').value = $('max_cost_rmb').value = 0;
+}
+
+function setTokenPreset(tokens) {
+  $('daily_tokens').value = $('max_total_tokens').value = tokens;
+}
+
+function setTokenUnlimited() {
+  setTokenPreset(0);
+}
+
+const defaultLimits = {daily_rmb: 100, max_cost_rmb: 100, daily_tokens: 60000000, max_total_tokens: 60000000};
+const limitKeys = Object.keys(defaultLimits);
+let prevLimits = null;
+let savedLimits = null;
+
+function updateUnlimitedButton(limits) {
+  const btn = $('btnAllUnlimited');
+  if (!limitKeys.every(key => Number.isFinite(limits[key]))) return;
+  savedLimits = Object.fromEntries(limitKeys.map(key => [key, limits[key]]));
+  const unlimited = limitKeys.every(key => savedLimits[key] === 0);
+  btn.setAttribute('aria-pressed', String(unlimited));
+  btn.textContent = unlimited ? '🔒 已解限（点击恢复限额）' : '🔓 一键全部解限（无上限）';
+}
+
+async function toggleAllUnlimited() {
+  const btn = $('btnAllUnlimited');
+  if (btn.disabled || !savedLimits) return;
+  const restore = limitKeys.every(key => savedLimits[key] === 0);
+  const before = Object.fromEntries(limitKeys.map(key => [key, $(key).value]));
+  if (!restore) {
+    prevLimits = {...savedLimits};
+    for (const key of limitKeys) {
+      const value = Number(before[key]);
+      if ($(key).validity.valid && value > 0 && (!key.endsWith('tokens') || value >= 10000)) prevLimits[key] = value;
+    }
+  }
+  btn.disabled = true;
+  for (const key of limitKeys) $(key).value = restore ? (prevLimits || defaultLimits)[key] : 0;
+  try {
+    if (!await saveConfig()) {
+      for (const key of limitKeys) $(key).value = before[key];
+    }
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function setDurationPreset(mins) {
@@ -3110,6 +3458,8 @@ function gatherPayload() {
   const prov = {
     base_url: ($('base_url').value || '').trim(),
     model: ($('model_name').value || '').trim(),
+    timeout_sec: Number($('provider_timeout_sec').value),
+    max_tokens: Number($('provider_max_tokens').value),
     verify_ssl: !$('allow_self_signed_ssl').checked,
     bypass_proxy: !!$('bypass_proxy').checked,
   };
@@ -3126,7 +3476,7 @@ function gatherPayload() {
       search_hours: Number($('search_hours').value),
       search_results: Number($('search_results').value),
       max_backlog: Number($('max_backlog').value),
-      report_downloads: Number($('report_downloads').value),
+      ...ratioSettings(),
       report_hour: Number($('report_hour').value),
       continuous_search: !!$('continuous_search').checked,
       scout_workers: scoutWorkersConfigured,
@@ -3156,15 +3506,23 @@ async function loadConfig() {
   const cfg = await api('/api/config');
   previewRatio((cfg.scheduler.domestic_ratio * 100).toFixed(2));
   $('cn_sources_enabled').checked = cfg.scheduler.cn_sources_enabled;
+  $('cn_academic_enabled').checked = cfg.scheduler.cn_academic_enabled;
+  $('cn_academic_require_pdf').checked = cfg.scheduler.cn_academic_require_pdf ?? true;
+  $('cn_arxiv_enabled').checked = cfg.scheduler.cn_arxiv_enabled ?? true;
+  $('sina_reports_enabled').checked = cfg.scheduler.sina_reports_enabled;
+  $('strict_evidence').checked = cfg.scheduler.strict_evidence;
   $('academic_weight').value = cfg.scheduler.academic_weight;
   $('daily_rmb').value = cfg.scheduler.daily_rmb;
   $('max_cost_rmb').value = cfg.budget.max_cost_rmb;
   $('daily_tokens').value = cfg.scheduler.daily_tokens;
   $('max_total_tokens').value = cfg.budget.max_total_tokens;
+  updateUnlimitedButton({...cfg.scheduler, ...cfg.budget});
+  $('btnAllUnlimited').disabled = false;
   $('search_hours').value = cfg.scheduler.search_hours;
   $('search_results').value = cfg.scheduler.search_results;
   $('max_backlog').value = cfg.scheduler.max_backlog;
-  $('report_downloads').value = cfg.scheduler.report_downloads;
+  $('report_downloads').defaultValue = cfg.scheduler.report_downloads ?? '';
+  $('report_downloads').value = $('report_downloads').defaultValue;
   $('report_hour').value = cfg.scheduler.report_hour;
   $('continuous_search').checked = !!cfg.scheduler.continuous_search;
   scoutWorkersConfigured = Number(cfg.scheduler.scout_workers || 5);
@@ -3178,6 +3536,8 @@ async function loadConfig() {
   const p = cfg.provider_info;
   $('base_url').value = p.base_url || 'https://api.deepseek.com/v1';
   $('model_name').value = p.model || 'deepseek-flash';
+  $('provider_timeout_sec').value = p.timeout_sec ?? 180;
+  $('provider_max_tokens').value = p.max_tokens ?? 8192;
   $('allow_self_signed_ssl').checked = p.verify_ssl === false;
   $('bypass_proxy').checked = !!p.bypass_proxy;
   $('api_key').value = '';
@@ -3188,6 +3548,11 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
+  if (!$('ratioForm').reportValidity()) return false;
+  if (!$('provider_timeout_sec').reportValidity() || !$('provider_max_tokens').reportValidity()) return false;
+  for (const key of limitKeys) {
+    if (!$(key).reportValidity()) return false;
+  }
   try {
     await api('/api/config', { method: 'POST', body: JSON.stringify(gatherPayload()) });
     $('api_key').value = '';
@@ -3214,6 +3579,16 @@ async function startRun() {
   }
 }
 
+async function oneClickStart() {
+  try {
+    await api('/api/control/reset-cooldown', { method: 'POST', body: '{}' });
+  } catch (e) {
+    showToast('清除冷却失败: ' + e.message, false);
+    return;
+  }
+  await startRun();
+}
+
 async function stopRun() {
   try {
     await api('/api/control/stop', { method: 'POST', body: '{}' });
@@ -3237,7 +3612,7 @@ async function collectOnce() {
 async function resetCooldown() {
   try {
     await api('/api/control/reset-cooldown', { method: 'POST', body: '{}' });
-    showToast('已清除 arXiv / Crossref 搜索冷却，下次调度将立即拉取新文章。', true);
+    showToast('已清除国内外采集冷却，海外采集仍受今日配额限制。', true);
     await refreshStatus();
   } catch (e) {
     showToast('清除冷却失败: ' + e.message, false);
@@ -3256,14 +3631,28 @@ async function exportReports() {
 function setBar(barId, pct) {
   const el = $(barId);
   const clamped = Math.min(100, Math.max(0, pct));
-  el.firstElementChild.style.width = clamped.toFixed(1) + '%';
+  el.firstElementChild.style.width = clamped > 0 ? clamped.toFixed(1) + '%' : '0%';
   el.className = 'bar' + (pct >= 90 ? ' err' : pct >= 70 ? ' warn' : '');
+}
+
+function summarizeErrors(errors) {
+  const groups = new Map();
+  for (const [name, code] of Object.entries(errors || {})) {
+    const base = name.replace(/_\d+$/, '');
+    const key = JSON.stringify([base, code]);
+    if (!groups.has(key)) groups.set(key, {name, base, code, count: 0});
+    groups.get(key).count++;
+  }
+  const items = Array.from(groups.values(), ({name, base, code, count}) =>
+    count > 1 ? `${base}(×${count})=${code}` : `${name}=${code}`);
+  return items.length ? '异常: ' + items.join(', ') : '';
 }
 
 async function refreshStatus() {
   try {
     const [st, lg] = await Promise.all([api('/api/status'), api('/api/logs')]);
     lastStatus = st;
+    updateUnlimitedButton(st.limits || {});
     renderRatio(st);
     $('factorColors').innerHTML = colorButtons(st.factor_colors);
     if (st.process && st.process.server_now) {
@@ -3306,6 +3695,9 @@ async function refreshStatus() {
     else if (label === 'degraded') { cls = 'warn'; }
     badge.className = 'badge ' + cls;
     $('statusText').textContent = label;
+    const dual = $('dualEngineBadge');
+    dual.hidden = !(st.dual_engine || st.phase === 'running');
+    dual.textContent = `双引擎并行 · 找文章 ${st.scout_active ?? 0}/${st.scout_workers ?? '—'} · 读论文 ${st.reader_active ?? 0}/${st.reader_workers ?? '—'}`;
 
     if (proc.running) {
       const rem = proc.remaining_seconds > 0 ? ` · 剩余 ${Math.ceil(proc.remaining_seconds / 60)} 分钟` : ' · 不限时';
@@ -3318,14 +3710,14 @@ async function refreshStatus() {
     const sp = st.spend || {}, lim = st.limits || {};
     const dPct = lim.daily_rmb > 0 ? (sp.daily_rmb / lim.daily_rmb * 100) : 0;
     const tPct = lim.max_cost_rmb > 0 ? (sp.rmb / lim.max_cost_rmb * 100) : 0;
-    $('kpiDailyRmb').textContent = `¥${Number(sp.daily_rmb || 0).toFixed(3)} / ¥${Number(lim.daily_rmb || 0).toFixed(0)}`;
+    $('kpiDailyRmb').textContent = formatRmbUsage(sp.daily_rmb, lim.daily_rmb);
     $('kpiDailyPct').textContent = `${dPct.toFixed(1)}%`;
-    $('kpiDailyTok').textContent = `${fmtTokM(sp.daily_tokens)} / ${fmtTokM(lim.daily_tokens)} tok`;
+    $('kpiDailyTok').textContent = formatTokenUsage(sp.daily_tokens, lim.daily_tokens) + (lim.daily_tokens > 0 ? ' tok' : '');
     setBar('barDailyRmb', dPct);
 
-    $('kpiTotalRmb').textContent = `¥${Number(sp.rmb || 0).toFixed(3)} / ¥${Number(lim.max_cost_rmb || 0).toFixed(0)}`;
+    $('kpiTotalRmb').textContent = formatRmbUsage(sp.rmb, lim.max_cost_rmb);
     $('kpiTotalPct').textContent = `${tPct.toFixed(1)}%`;
-    $('kpiTotalTok').textContent = `${fmtTokM(sp.tokens)} / ${fmtTokM(lim.max_total_tokens)} tok`;
+    $('kpiTotalTok').textContent = formatTokenUsage(sp.tokens, lim.max_total_tokens) + (lim.max_total_tokens > 0 ? ' tok' : '');
     setBar('barTotalRmb', tPct);
 
     const cnt = st.counts || {};
@@ -3344,11 +3736,11 @@ async function refreshStatus() {
       ? `搜论文冷却 ${Math.ceil(st.search_cooldown_seconds / 60)}m`
       : '搜索就绪';
 
-    $('queuePills').innerHTML = Object.entries(q).map(([k, v]) => `<span class="pill">${escHtml(k)}: ${escHtml(v)}</span>`).join('')
-      || '<span class="pill">队列为空</span>';
+    const queueCounts = {READY: 0, PROCESSING: 0, DONE: 0, FAILED: 0, SKIPPED_LOW_SIGNAL: 0, ...q};
+    $('queuePills').innerHTML = Object.entries(queueCounts).map(([k, v]) =>
+      `<span class="pill">${escHtml(k)}: ${escHtml(v ?? 0)}</span>`).join('');
 
-    const errs = Object.entries(st.errors || {});
-    $('errSummary').textContent = errs.length ? '异常: ' + errs.map(([k, v]) => `${k}=${v}`).join(', ') : '';
+    $('errSummary').textContent = summarizeErrors(st.errors);
 
     const box = $('logBox');
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -3451,20 +3843,30 @@ def make_handler(
                 self._send_json(read_safe_settings(config_path, example_path))
                 return
             if path == "/api/agents":
+                safe_cfg = read_safe_settings(config_path, example_path)
+                scheduler = safe_cfg["scheduler"]
+                if qs.get("scout_preview") == ["1"]:
+                    self._send_json({
+                        n: {sid: _agent_display_name(sid) for sid in build_scout_ids(n, scheduler["domestic_ratio"])}
+                        for n in range(1, 21)
+                    })
+                    return
                 try:
                     status = json.loads((runs_dir / "status.json").read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     status = {}
-                safe_cfg = read_safe_settings(config_path, example_path)
                 pinfo = proc_mgr.info()
                 pool_total = int(pinfo.get("workers") or 0) if pinfo.get("running") else int(safe_cfg["console_defaults"]["workers"])
-                sw = safe_cfg["scheduler"]["scout_workers"]
-                self._send_json(
-                    collect_agent_activity(
-                        db_path, runs_dir, status, pinfo,
-                        scout_workers=sw, total_workers=max(1, min(50, pool_total)),
-                    )
+                activity = collect_agent_activity(
+                    db_path, runs_dir, status if isinstance(status, dict) else {}, pinfo,
+                    scout_workers=scheduler["scout_workers"], total_workers=max(1, min(50, pool_total)),
+                    domestic_ratio=scheduler["domestic_ratio"],
                 )
+                stats = _empty_region_stats()
+                if db_path.is_file():
+                    with StateStore(db_path) as store:
+                        stats = _store_region_stats(store)
+                self._send_json({**activity, **_region_snapshot(stats, scheduler)})
                 return
             if path == "/api/status":
                 self._send_json(
@@ -3569,12 +3971,14 @@ def make_handler(
                         cur = json.loads(sched_path.read_text(encoding="utf-8")) if sched_path.is_file() else {}
                     except (OSError, ValueError):
                         cur = {}
-                    cur["next_search"] = 0
-                    cur["next_crossref"] = 0
-                    cur["next_reports"] = 0
-                    cur["next_cn"] = 0
-                    cur["next_cn_sources"] = 0
-                    sched_path.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+                    if not isinstance(cur, dict):
+                        cur = {}
+                    for key in ("next_search", "next_crossref", "next_reports", "next_cn", "next_cn_sources",
+                                "next_sina", "next_cn_acad", "next_cn_arxiv", "next_snowball"):
+                        cur[key] = 0
+                    tmp_sched = sched_path.with_name(f"{sched_path.name}.{os.getpid()}.tmp")
+                    tmp_sched.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_sched, sched_path)
                     self._send_json({"ok": True, "schedule": cur})
                     return
                 if path == "/api/control/test-api":

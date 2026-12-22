@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import inspect
 import itertools
 import json
 import os
@@ -32,6 +33,12 @@ from .hooks import (
 from .ingest import ingest_arxiv, ingest_catalog_seeds, ingest_inbox
 from .llm_client import MockLLMClient, OpenAICompatClient, parse_json_payload
 from .parser import parse_document, select_high_signal_pages
+
+try:
+    from .parser import is_low_signal_document
+except ImportError:
+    def is_low_signal_document(doc, article=None):
+        return False, ""
 
 
 def load_config(config_path: Path | None) -> dict[str, Any]:
@@ -240,6 +247,7 @@ class FactorMiningRunner:
         self.cache_dir = cache_dir
         self.output_dir = output_dir
         self.max_workers = max_workers or int(config.get("concurrency", {}).get("max_workers", 50))
+        self._compact_sem = threading.Semaphore(max(2, min(6, max(1, self.max_workers) // 4 or 2)))
         self.system_prompt = load_system_prompt(prompt_path)
         self.checker = DSLChecker()
         if deduplicator is not None:
@@ -251,8 +259,8 @@ class FactorMiningRunner:
         self.pricing = config.get("pricing_rmb_per_1m", {"input_miss": 2.0, "input_hit": 0.2, "output": 3.0})
         self.budget = config.get("budget", {"max_cost_rmb": 20.0, "max_total_tokens": 12_000_000})
         self.syntax_repair_retries = int(config.get("concurrency", {}).get("syntax_repair_retries", 1))
-        self.max_pages = int(config.get("ingest", {}).get("max_pages_per_doc", 6))
-        self.max_chars = int(config.get("ingest", {}).get("max_chars_per_doc", 14000))
+        self.max_pages = int(config.get("ingest", {}).get("max_pages_per_doc", 8))
+        self.max_chars = int(config.get("ingest", {}).get("max_chars_per_doc", 16000))
 
         self._stop_event = threading.Event()
         self._stats_lock = threading.Lock()
@@ -333,18 +341,28 @@ class FactorMiningRunner:
                 self._active_articles.pop(article_id, None)
                 self._flush_active_locked(run_id)
 
-    def _call(self, prompt, worker_id, run_id, article_id, stage):
+    def _call(self, prompt, worker_id, run_id, article_id, stage, max_tokens_override=None):
         if self._stop_event.is_set() or (self.guard and self.stop_file.exists()):
             return None
-        reservation = None
-        if self.guard:
-            reservation = self.guard.reserve(self.system_prompt, prompt)
-            if reservation is None:
-                self._budget_tripped = True
-                self._stop_event.set()
-                return None
+        reservations = []
         try:
-            resp = self.client.chat(self.system_prompt, prompt)
+            if self.guard:
+                prompts = [prompt]
+                if isinstance(self.client, OpenAICompatClient):
+                    prompts.append(prompt + self.client.retry_hint)
+                for request in prompts:
+                    reservation = self.guard.reserve(self.system_prompt, request)
+                    if reservation is None:
+                        self._budget_tripped = True
+                        self._stop_event.set()
+                        return None
+                    reservations.append(reservation)
+            kwargs = {}
+            if max_tokens_override is not None:
+                params = inspect.signature(self.client.chat).parameters
+                if "max_tokens_override" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["max_tokens_override"] = max_tokens_override
+            resp = self.client.chat(self.system_prompt, prompt, **kwargs)
             if resp.usage_source == "unavailable":
                 reason = "missing_credential" if resp.status == "missing_credential" else "usage_unavailable"
                 self._stop_event.set()
@@ -361,7 +379,7 @@ class FactorMiningRunner:
             )
             return resp, cost, tripped
         finally:
-            if reservation is not None:
+            for reservation in reservations:
                 self.guard.release(reservation)
 
     def _process_one(self, article: dict[str, Any], worker_id: str, run_id: str) -> dict[str, Any]:
@@ -419,8 +437,19 @@ class FactorMiningRunner:
             )
             return {"status": "ocr_needed", "accepted": 0, "blocked": 1, "gaps": 0, "tokens": 0, "cost": 0.0}
 
+        low_signal, reason = is_low_signal_document(doc, article)
+        if low_signal:
+            self.store.update_article_status(
+                article_id, "SKIPPED_LOW_SIGNAL", sha256=doc.sha256, page_count=doc.page_count,
+                error_msg=reason, inc_retry=False,
+            )
+            return {"status": "skipped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+        broker = (article.get("source_kind") in ("eastmoney_report", "sina_report")
+                  or article.get("source_type") == "broker_research")
         selected_pages, sliced_text = select_high_signal_pages(
-            doc, max_pages=self.max_pages, max_chars=self.max_chars
+            doc, max_pages=max(8, self.max_pages) if broker else self.max_pages,
+            max_chars=max(16000, self.max_chars) if broker else self.max_chars,
         )
         user_prompt = build_user_prompt(article, selected_pages, sliced_text)
 
@@ -429,33 +458,61 @@ class FactorMiningRunner:
             article, worker_id, run_id, "大模型提取",
             page_count=doc.page_count, selected_pages=selected_pages,
         )
-        result = self._call(user_prompt, worker_id, run_id, article_id, "extract")
-        if result is None:
-            return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
-        resp, cost, tripped = result
-        tokens_used = resp.prompt_tokens + resp.completion_tokens
-        cost_used = cost
-        if tripped:
-            with self._stats_lock:
-                self._budget_tripped = True
-            self._stop_event.set()
-
-        if resp.status == "missing_credential":
-            self.store.update_article_status(article_id, "READY", error_msg=resp.error_msg)
-            return {"status": "paused", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
-        if resp.status != "ok":
+        tokens_used = 0
+        cost_used = 0.0
+        last_err_hint = ""
+        last_status = ""
+        for stage in ("extract", "extract_compact"):
+            if stage == "extract_compact":
+                selected_pages, sliced_text = select_high_signal_pages(
+                    doc, max_pages=min(3, self.max_pages), max_chars=min(6000, self.max_chars),
+                )
+                user_prompt = build_user_prompt(article, selected_pages, sliced_text) + (
+                    "\n\n请仅提取最明确的最多 3 个闭式因子，blocked_candidates 留空 []，直接输出紧凑 JSON，"
+                    '若无明确闭式公式则返回 {"article_relevant":false,"article_summary":"","factors":[],"blocked_candidates":[]}'
+                )
+                hint = last_err_hint.lower()
+                with self._compact_sem:
+                    if last_status != "ok" or "timed out" in hint or "http 400" in hint or "http 422" in hint:
+                        override = min(int(getattr(self.client, "max_tokens", 8192) or 8192), 8192)
+                    else:
+                        override = getattr(self.client, "max_tokens_cap", 16384)
+                    result = self._call(user_prompt, worker_id, run_id, article_id, stage, max_tokens_override=override)
+            else:
+                result = self._call(user_prompt, worker_id, run_id, article_id, stage)
+            if result is None:
+                return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0,
+                        "tokens": tokens_used, "cost": cost_used}
+            resp, cost, tripped = result
+            tokens_used += resp.prompt_tokens + resp.completion_tokens
+            cost_used += cost
+            if tripped:
+                with self._stats_lock:
+                    self._budget_tripped = True
+                self._stop_event.set()
+            if resp.status == "missing_credential":
+                self.store.update_article_status(article_id, "READY", error_msg=resp.error_msg)
+                return {"status": "paused", "accepted": 0, "blocked": 0, "gaps": 0,
+                        "tokens": tokens_used, "cost": cost_used}
+            error = resp.error_msg
+            last_err_hint = error or ""
+            last_status = resp.status
+            if resp.status == "ok":
+                try:
+                    parsed = parse_json_payload(resp.content)
+                    break
+                except ValueError as exc:
+                    if stage == "extract":
+                        if self._stop_event.is_set():
+                            return {"status": "budget_stopped", "accepted": 0, "blocked": 0, "gaps": 0,
+                                    "tokens": tokens_used, "cost": cost_used}
+                        continue
+                    error = f"JSON 解析失败: {exc}"
+            elif stage == "extract" and resp.usage_source != "unavailable" and not self._stop_event.is_set():
+                continue
             self.store.update_article_status(
                 article_id, "FAILED", sha256=doc.sha256, page_count=doc.page_count,
-                error_msg=resp.error_msg, inc_retry=True,
-            )
-            return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": tokens_used, "cost": cost_used}
-
-        try:
-            parsed = parse_json_payload(resp.content)
-        except Exception as e:
-            self.store.update_article_status(
-                article_id, "FAILED", sha256=doc.sha256, page_count=doc.page_count,
-                error_msg=f"JSON 解析失败: {e}", inc_retry=True,
+                error_msg=error, inc_retry=True,
             )
             return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": tokens_used, "cost": cost_used}
 
@@ -486,7 +543,11 @@ class FactorMiningRunner:
             if hold_ocr_candidate(self.store, article, cand, doc):
                 blocked += 1
                 continue
-            ev = hook_verify_evidence(cand, doc)
+            ev = hook_verify_evidence(
+                cand, doc,
+                expected_sha256=str(article.get("sha256") or ""),
+                strict=bool(self.config.get("scheduler", {}).get("strict_evidence", False)),
+            )
             dsl = hook_validate_dsl(self.checker, cand)
 
             # Bounded 1-shot syntax repair ONLY for E_SYNTAX (never bypass E_UNKNOWN_OP or E_LOOKAHEAD!)
@@ -639,6 +700,8 @@ class FactorMiningRunner:
                             continue
                         if res["status"] == "done":
                             stats["articles_done"] += 1
+                        elif res["status"] == "skipped":
+                            stats["articles_skipped"] = stats.get("articles_skipped", 0) + 1
                         stats["factors_accepted"] += res["accepted"]
                         stats["records_blocked"] += res["blocked"]
                         stats["operator_gaps_found"] += res["gaps"]
@@ -839,7 +902,11 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
                 if hold_ocr_candidate(store, art, cand, doc):
                     blocked += 1
                     continue
-                ev = hook_verify_evidence(cand, doc)
+                ev = hook_verify_evidence(
+                    cand, doc,
+                    expected_sha256=str(art.get("sha256") or ""),
+                    strict=bool(config.get("scheduler", {}).get("strict_evidence", False)),
+                )
                 dsl = hook_validate_dsl(checker, cand)
                 if not dsl.ok:
                     if dsl.error_code == "E_UNKNOWN_OP":

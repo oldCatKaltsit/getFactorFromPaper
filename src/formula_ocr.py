@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import threading
+from contextlib import suppress
 from pathlib import Path
 
 from . import PACKAGE_ROOT
@@ -33,6 +34,9 @@ def _clips(fitz, page, scanned):
 
 def _ocr(raw, pages, tessdata):
     import pymupdf as fitz
+    with suppress(Exception):
+        fitz.TOOLS.mupdf_display_errors(False)
+        fitz.TOOLS.mupdf_display_warnings(False)
     results = {}
     remaining = 12
     complete = True

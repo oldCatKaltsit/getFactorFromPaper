@@ -1,4 +1,5 @@
 """Admission control for scheduled calls. Accounting uses the configured tariffs."""
+import math
 import threading
 
 
@@ -23,14 +24,18 @@ class Budget:
         self.store = runner.store
         self.pricing = runner.pricing
         self.output = getattr(runner.client, 'max_tokens', 3072)
-        self.limits = dict(tokens=runner.budget['max_total_tokens'],
-                           rmb=runner.budget['max_cost_rmb'],
-                           daily_tokens=settings['daily_tokens'], daily_rmb=settings['daily_rmb'])
-        if any(not 0 < float(v) < float("inf") for v in self.limits.values()):
-            raise ValueError("Scheduled budgets must be positive")
+        self.limits = self.read_limits(runner.budget, settings)
         self.lock = threading.Lock()
         self.reserved = [0, 0.0]
         self.reason = None
+
+    @staticmethod
+    def read_limits(budget, settings):
+        limits = dict(tokens=float(budget['max_total_tokens']), rmb=float(budget['max_cost_rmb']),
+                      daily_tokens=float(settings['daily_tokens']), daily_rmb=float(settings['daily_rmb']))
+        if any(not math.isfinite(v) or v < 0 for v in limits.values()):
+            raise ValueError("Scheduled budgets must be non-negative")
+        return limits
 
     def reserve(self, system, prompt):
         # Conservative estimate for byte-level tokenizers, plus message framing.
@@ -43,7 +48,7 @@ class Budget:
             spent = usage(self.store)
             for key, limit in self.limits.items():
                 i = int(key.endswith('rmb'))
-                if spent[key] + self.reserved[i] + request[i] > limit:
+                if limit > 0 and spent[key] + self.reserved[i] + request[i] > limit:
                     self.reason = key
                     return None
             for i in range(2):

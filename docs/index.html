@@ -1,0 +1,1191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>getFactorFromPaper · 文献因子挖掘在线看板</title>
+<style>
+  :root {
+    --bg: #0a0e1a;
+    --surface: #111827;
+    --card: #121a2e;
+    --card-2: #17213a;
+    --border: #1f2d4d;
+    --border-hi: #2e4372;
+    --text: #e6edf7;
+    --muted: #8b9bb8;
+    --dim: #627394;
+    --blue: #3b82f6;
+    --cyan: #22d3ee;
+    --green: #10b981;
+    --yellow: #f59e0b;
+    --red: #ef4444;
+    --purple: #a78bfa;
+    --row-hover: #1a2542;
+    --mono: ui-monospace, 'Cascadia Code', 'SF Mono', 'Fira Code', Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: radial-gradient(circle at 15% 0%, rgba(59,130,246,.08), transparent 40%), var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    line-height: 1.5;
+    padding: 20px 24px 48px;
+  }
+  a { color: #60a5fa; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1480px; margin: 0 auto; }
+
+  /* Header */
+  .header {
+    display: flex; flex-wrap: wrap; gap: 16px;
+    justify-content: space-between; align-items: center;
+    padding: 18px 22px; margin-bottom: 18px;
+    background: linear-gradient(135deg, rgba(18,26,46,.95), rgba(15,23,42,.95));
+    border: 1px solid var(--border); border-radius: 14px;
+  }
+  .title-block h1 {
+    font-size: 20px; font-weight: 700; letter-spacing: .3px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .badge-ro {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11px; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+    background: rgba(16,185,129,.14); color: #34d399; border: 1px solid rgba(16,185,129,.35);
+  }
+  .dot-live {
+    width: 7px; height: 7px; border-radius: 50%; background: #34d399;
+    display: inline-block;
+  }
+  .subtitle { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 13px; border-radius: 8px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border-hi); background: var(--card-2); color: var(--text);
+    cursor: pointer; transition: all .15s; text-decoration: none;
+  }
+  .btn:hover { background: #213054; border-color: var(--blue); text-decoration: none; }
+  .btn-primary { background: rgba(59,130,246,.2); border-color: rgba(59,130,246,.55); color: #93c5fd; }
+  .btn-primary:hover { background: rgba(59,130,246,.32); }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 18px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .kpi-value {
+    font-family: var(--mono); font-size: 28px; font-weight: 700;
+    margin: 6px 0 4px; font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar-track {
+    height: 8px; border-radius: 999px; background: #0c1324;
+    overflow: hidden; display: flex; margin-top: 10px; border: 1px solid rgba(255,255,255,.05);
+  }
+  .bar-seg { height: 100%; transition: width .3s; }
+  .seg-cn { background: linear-gradient(90deg, #3b82f6, #22d3ee); }
+  .seg-ov { background: #475569; }
+  .seg-green { background: var(--green); cursor: pointer; }
+  .seg-yellow { background: var(--yellow); cursor: pointer; }
+  .seg-red { background: var(--red); cursor: pointer; }
+  .mini-legend {
+    display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px;
+    font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .legend-btn {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: none; border: none; color: inherit; cursor: pointer; font-size: 11px; padding: 1px 4px; border-radius: 4px;
+  }
+  .legend-btn:hover { background: rgba(255,255,255,.07); color: var(--text); }
+  .swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  /* Analytics Row */
+  .analytics-grid {
+    display: grid; grid-template-columns: 1.05fr 1fr 1.15fr; gap: 14px;
+    margin-bottom: 18px;
+  }
+  .card-title {
+    font-size: 13px; font-weight: 700; color: var(--text);
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 12px;
+  }
+  .card-title span.hint { font-size: 11px; font-weight: 400; color: var(--dim); }
+  .hbar-row { margin-bottom: 9px; cursor: pointer; }
+  .hbar-row:last-child { margin-bottom: 0; }
+  .hbar-meta {
+    display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .hbar-bg { height: 7px; border-radius: 999px; background: #0c1324; overflow: hidden; }
+  .hbar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #22d3ee); }
+  .hbar-row:hover .hbar-meta { color: #93c5fd; }
+  .tag-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip-sm {
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    background: var(--card-2); border: 1px solid var(--border); color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .svg-box { width: 100%; height: 165px; position: relative; }
+  .svg-tooltip {
+    position: absolute; pointer-events: none; display: none; z-index: 5;
+    background: #0b1120; border: 1px solid var(--border-hi); border-radius: 8px;
+    padding: 7px 10px; font-size: 11px; color: var(--text); white-space: nowrap;
+    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  }
+
+  /* Tabs */
+  .tabs-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;
+    border-bottom: 1px solid var(--border); padding-bottom: 10px;
+  }
+  .tab-btn {
+    padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    cursor: pointer; transition: all .15s;
+  }
+  .tab-btn:hover { color: var(--text); background: rgba(255,255,255,.04); }
+  .tab-btn.active {
+    background: rgba(59,130,246,.16); border-color: rgba(59,130,246,.45); color: #93c5fd;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* Toolbar */
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-bottom: 12px;
+  }
+  .input, .select {
+    background: #0c1324; border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 11px; font-size: 12px; outline: none;
+  }
+  .input:focus, .select:focus { border-color: var(--blue); }
+  .input-search { min-width: 240px; flex: 1 1 240px; }
+  .pill-group { display: inline-flex; background: #0c1324; border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .pill {
+    padding: 5px 9px; border-radius: 6px; border: none; background: transparent;
+    color: var(--muted); font-size: 12px; cursor: pointer; font-weight: 500;
+  }
+  .pill.active { background: #1e2d4d; color: var(--text); }
+  .pill:hover:not(.active) { color: var(--text); }
+
+  /* Table */
+  .table-wrap {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; overflow-x: auto;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  thead { background: rgba(255,255,255,.025); }
+  th {
+    text-align: left; padding: 11px 12px; font-size: 11px; font-weight: 700;
+    color: var(--muted); text-transform: uppercase; letter-spacing: .4px;
+    border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  td {
+    padding: 11px 12px; border-top: 1px solid rgba(255,255,255,.04);
+    vertical-align: top; font-variant-numeric: tabular-nums;
+  }
+  tbody tr.clickable { cursor: pointer; }
+  tbody tr:hover { background: var(--row-hover); }
+
+  .color-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap;
+  }
+  .color-green { background: rgba(16,185,129,.15); color: #34d399; border: 1px solid rgba(16,185,129,.35); }
+  .color-yellow { background: rgba(245,158,11,.15); color: #fbbf24; border: 1px solid rgba(245,158,11,.35); }
+  .color-red { background: rgba(239,68,68,.15); color: #f87171; border: 1px solid rgba(239,68,68,.35); }
+  .region-cn { background: rgba(34,211,238,.12); color: #67e8f9; border: 1px solid rgba(34,211,238,.3); }
+  .region-ov { background: rgba(148,163,184,.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,.28); }
+  .tag-ver { background: rgba(16,185,129,.12); color: #6ee7b7; border: 1px solid rgba(16,185,129,.3); }
+  .tag-unver { background: rgba(100,116,139,.15); color: #94a3b8; border: 1px solid rgba(100,116,139,.3); }
+
+  .fac-name { font-weight: 600; color: var(--text); }
+  .fac-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .code-cell {
+    display: flex; align-items: flex-start; gap: 6px; max-width: 380px;
+  }
+  .code-expr {
+    font-family: var(--mono); font-size: 11.5px; color: #c7d2fe;
+    background: #0b1120; border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 8px; word-break: break-all; flex: 1; line-height: 1.4;
+    max-height: 62px; overflow: hidden;
+  }
+  .copy-btn {
+    flex-shrink: 0; padding: 4px 7px; font-size: 11px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--card-2); color: var(--muted); cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--blue); }
+
+  .pager {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; margin-top: 12px; font-size: 12px; color: var(--muted);
+  }
+  .pager-btns { display: flex; gap: 6px; align-items: center; }
+
+  /* Drawer & Modal */
+  .backdrop {
+    position: fixed; inset: 0; background: rgba(4,8,18,.72); backdrop-filter: blur(3px);
+    display: none; z-index: 40;
+  }
+  .backdrop.open { display: block; }
+  .drawer {
+    position: fixed; top: 0; right: 0; height: 100vh; width: min(620px, 94vw);
+    background: #0f1629; border-left: 1px solid var(--border-hi);
+    z-index: 50; transform: translateX(100%); transition: transform .2s ease;
+    display: flex; flex-direction: column;
+  }
+  .drawer.open { transform: translateX(0); }
+  .drawer-head {
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+  }
+  .drawer-body { padding: 18px 20px 32px; overflow-y: auto; flex: 1; }
+  .detail-section {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 13px 15px; margin-bottom: 12px;
+  }
+  .detail-label { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .4px; }
+  .detail-pre {
+    font-family: var(--mono); font-size: 12px; color: #dbeafe;
+    background: #080d1a; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; white-space: pre-wrap; word-break: break-word;
+  }
+  .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; font-size: 12px; }
+  .kv-item .k { color: var(--dim); font-size: 11px; }
+  .kv-item .v { color: var(--text); margin-top: 1px; word-break: break-word; }
+
+  .modal {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: min(580px, 92vw); max-height: 85vh; overflow-y: auto;
+    background: #0f1629; border: 1px solid var(--border-hi); border-radius: 14px;
+    padding: 20px 22px; z-index: 60; display: none;
+    box-shadow: 0 20px 60px rgba(0,0,0,.6);
+  }
+  .modal.open { display: block; }
+  .modal h2 { font-size: 16px; margin-bottom: 10px; }
+  .modal p, .modal li { font-size: 13px; color: var(--muted); margin-bottom: 7px; }
+  .modal ul { padding-left: 18px; margin-bottom: 10px; }
+  .modal code {
+    font-family: var(--mono); font-size: 12px; background: #080d1a;
+    border: 1px solid var(--border); padding: 2px 6px; border-radius: 4px; color: #93c5fd;
+  }
+
+  .error-banner {
+    display: none; padding: 18px 20px; border-radius: 12px; margin-bottom: 16px;
+    background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.4); color: #fecaca;
+  }
+  .empty-state { text-align: center; padding: 36px 16px; color: var(--muted); font-size: 13px; }
+  .num { text-align: right; font-family: var(--mono); }
+
+  @media (max-width: 1100px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .analytics-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    body { padding: 12px; }
+    .kpi-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="header">
+    <div class="title-block">
+      <h1>
+        <span>getFactorFromPaper</span>
+        <span style="color:var(--muted);font-weight:400;">· 文献因子挖掘看板</span>
+        <span class="badge-ro"><span class="dot-live"></span>GitHub Pages 只读快照模式</span>
+      </h1>
+      <div class="subtitle" id="meta-line">正在加载脱敏静态快照 ./data/snapshot.json ...</div>
+    </div>
+    <div class="actions">
+      <a class="btn" id="link-repo" href="https://github.com/oldCatKaltsit/getFactorFromPaper" target="_blank" rel="noopener noreferrer">GitHub 仓库 ↗</a>
+      <a class="btn btn-primary" href="./data/factors_meta.csv" download="factors_meta.csv">下载全量因子 CSV</a>
+      <a class="btn" href="./data/snapshot.json" target="_blank" rel="noopener noreferrer">原始快照 JSON</a>
+      <button class="btn" type="button" id="btn-guide">本地运行指南</button>
+    </div>
+  </header>
+
+  <div class="error-banner" id="error-banner"></div>
+
+  <section class="kpi-grid">
+    <div class="card">
+      <div class="kpi-label"><span>入库标准因子</span><span id="kpi-yield-badge">—</span></div>
+      <div class="kpi-value" id="kpi-factors">—</div>
+      <div class="kpi-sub" id="kpi-verified">双核验通过 —</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span>国内 / 海外配比</span><span id="kpi-cn-target">重点聚焦国内</span></div>
+      <div class="kpi-value" id="kpi-cn-pct">—</div>
+      <div class="kpi-sub" id="kpi-cn-sub">文章 — · 因子 —</div>
+      <div class="bar-track" id="bar-region"></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span>因子质量分级（绿 / 黄 / 红）</span><span style="font-size:11px;color:var(--dim);">点击快筛</span></div>
+      <div class="kpi-value" id="kpi-green-pct">—</div>
+      <div class="bar-track" id="bar-colors"></div>
+      <div class="mini-legend" id="legend-colors"></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label"><span>累计文献处理与算力</span><span id="kpi-cache-badge">缓存 —</span></div>
+      <div class="kpi-value" id="kpi-articles">—</div>
+      <div class="kpi-sub" id="kpi-tokens">Tokens — · 拦截 — · 缺口 —</div>
+    </div>
+  </section>
+
+  <section class="analytics-grid">
+    <div class="card">
+      <div class="card-title"><span>国内 vs 海外产出对比</span><span class="hint">文章 · 因子 · 单篇产出</span></div>
+      <div id="chart-region-yield"></div>
+      <div class="tag-wrap" id="source-type-tags"></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>因子大类分布</span><span class="hint">点击分类可联动筛选</span></div>
+      <div id="chart-categories"></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>近期跑批趋势（最近 15 批）</span><span class="hint">蓝柱: 完成篇数 · 绿点: 入库因子</span></div>
+      <div class="svg-box" id="chart-runs-box">
+        <div class="svg-tooltip" id="runs-tooltip"></div>
+      </div>
+    </div>
+  </section>
+
+  <nav class="tabs-bar" role="tablist">
+    <button class="tab-btn active" data-tab="factors" type="button">因子库 (<span id="tab-cnt-factors">0</span>)</button>
+    <button class="tab-btn" data-tab="articles" type="button">近期处理文献 (<span id="tab-cnt-articles">0</span>)</button>
+    <button class="tab-btn" data-tab="gaps" type="button">算子缺口 (<span id="tab-cnt-gaps">0</span>)</button>
+    <button class="tab-btn" data-tab="runs" type="button">历史跑批记录 (<span id="tab-cnt-runs">0</span>)</button>
+  </nav>
+
+  <!-- Tab 1: Factors -->
+  <section class="tab-panel active" id="panel-factors">
+    <div class="toolbar">
+      <input class="input input-search" id="f-search" type="search" placeholder="搜索因子名 / ID / DSL 公式 / 论文标题 / 机构...">
+      <div class="pill-group" id="f-color-group">
+        <button class="pill active" data-color="" type="button">全部</button>
+        <button class="pill" data-color="green" type="button">🟢 绿</button>
+        <button class="pill" data-color="yellow" type="button">🟡 黄</button>
+        <button class="pill" data-color="red" type="button">🔴 红</button>
+      </div>
+      <div class="pill-group" id="f-region-group">
+        <button class="pill active" data-region="" type="button">全部地区</button>
+        <button class="pill" data-region="cn" type="button">国内</button>
+        <button class="pill" data-region="overseas" type="button">海外</button>
+      </div>
+      <select class="select" id="f-category"><option value="">全部分类</option></select>
+      <select class="select" id="f-verified">
+        <option value="">核验状态: 全部</option>
+        <option value="1">已双核验</option>
+        <option value="0">待核验</option>
+      </select>
+      <select class="select" id="f-sort">
+        <option value="newest">排序: 最新入库</option>
+        <option value="impact">排序: 影响分降序</option>
+        <option value="color">排序: 绿 → 黄 → 红</option>
+      </select>
+      <button class="btn" type="button" id="f-reset">重置筛选</button>
+      <button class="btn btn-primary" type="button" id="f-export-csv">导出当前筛选 CSV</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>分级</th>
+            <th>因子名称 / 分类</th>
+            <th>标准 DSL 公式</th>
+            <th>地区 / 来源</th>
+            <th>核验</th>
+            <th class="num">影响分</th>
+            <th>入库时间</th>
+          </tr>
+        </thead>
+        <tbody id="factors-tbody"></tbody>
+      </table>
+    </div>
+    <div class="pager">
+      <div id="pager-info">共 0 条</div>
+      <div class="pager-btns">
+        <select class="select" id="f-page-size">
+          <option value="25">25 条/页</option>
+          <option value="50">50 条/页</option>
+          <option value="100">100 条/页</option>
+        </select>
+        <button class="btn" type="button" id="p-prev">上一页</button>
+        <span id="p-num" style="font-family:var(--mono);padding:0 6px;">1 / 1</span>
+        <button class="btn" type="button" id="p-next">下一页</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: Recent Articles -->
+  <section class="tab-panel" id="panel-articles">
+    <div class="toolbar">
+      <input class="input input-search" id="a-search" type="search" placeholder="筛选文献标题 / 机构 / 来源...">
+      <select class="select" id="a-region">
+        <option value="">全部地区</option>
+        <option value="cn">国内</option>
+        <option value="overseas">海外</option>
+      </select>
+      <select class="select" id="a-status">
+        <option value="">全部状态</option>
+        <option value="DONE">DONE</option>
+        <option value="FAILED">FAILED</option>
+        <option value="OCR_NEEDED">OCR_NEEDED</option>
+      </select>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>状态</th>
+            <th>文献标题 / 机构</th>
+            <th>地区 / 来源</th>
+            <th class="num">页数</th>
+            <th class="num">入库因子</th>
+            <th class="num">门禁拦截</th>
+            <th class="num">Tokens</th>
+            <th>更新时间</th>
+          </tr>
+        </thead>
+        <tbody id="articles-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab 3: Operator Gaps -->
+  <section class="tab-panel" id="panel-gaps">
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-title"><span>高频缺失算子 Top 排行</span><span class="hint">点击算子名快速筛选下方明细</span></div>
+      <div id="gaps-top-bars"></div>
+    </div>
+    <div class="toolbar">
+      <input class="input input-search" id="g-search" type="search" placeholder="搜索缺失算子名 / 因子名 / 公式...">
+      <button class="btn" type="button" id="g-clear">清空筛选</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>缺失算子</th>
+            <th>建议签名</th>
+            <th>关联因子</th>
+            <th>表达式</th>
+            <th>页码</th>
+            <th>记录时间</th>
+          </tr>
+        </thead>
+        <tbody id="gaps-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab 4: Runs -->
+  <section class="tab-panel" id="panel-runs">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>开始时间</th>
+            <th>Run ID</th>
+            <th>模型</th>
+            <th class="num">并发</th>
+            <th class="num">完成 / 尝试</th>
+            <th class="num">入库 / 拦截 / 缺口</th>
+            <th class="num">Tokens</th>
+            <th class="num">估算费用</th>
+            <th class="num">墙钟耗时</th>
+          </tr>
+        </thead>
+        <tbody id="runs-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<!-- Backdrop -->
+<div class="backdrop" id="backdrop"></div>
+
+<!-- Factor Detail Drawer -->
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <div id="d-badges" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;"></div>
+      <h2 id="d-title" style="font-size:16px;line-height:1.35;"></h2>
+      <div id="d-sub" style="font-size:12px;color:var(--muted);margin-top:3px;"></div>
+    </div>
+    <button class="btn" type="button" id="d-close">关闭</button>
+  </div>
+  <div class="drawer-body" id="d-body"></div>
+</aside>
+
+<!-- Local Run Guide Modal -->
+<div class="modal" id="guide-modal" role="dialog" aria-modal="true">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+    <h2 style="margin:0;">本地运行 50 并发控制台指南</h2>
+    <button class="btn" type="button" id="guide-close">关闭</button>
+  </div>
+  <p>本页面为 <strong>GitHub Pages 只读静态快照</strong>，仅展示脱敏后的文献因子产出与运行指标，不包含 API Key、内网地址或后台执行能力。</p>
+  <ul>
+    <li><strong>一键启动本地控制台（Windows）</strong>：克隆仓库后，双击根目录 <code>start_console.bat</code>（或运行 <code>python scripts/launcher.py</code>），浏览器自动打开 <code>http://127.0.0.1:8765</code>。</li>
+    <li><strong>本地专属能力</strong>：配置模型 API Key、启停 50 并发双引擎（采集 + 阅读）、调节每日/累计预算上限与解限、手动覆写绿/黄/红分级、查看实时运行日志。</li>
+    <li><strong>更新在线快照</strong>：本地跑完新批次后，执行 <code>python scripts/export_pages_snapshot.py</code> 自动生成脱敏后的 <code>docs/data/snapshot.json</code> 与 <code>docs/data/factors_meta.csv</code> 并 <code>git push</code>，本页面即自动同步更新。</li>
+  </ul>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const SOURCE_LABELS = {
+    private_fund: '私募研报',
+    industry_quant: '国内金工',
+    broker_research: '券商研报',
+    cn_academic: '国内高校',
+    academic_paper: '海外论文',
+    conference: '会议/研讨',
+  };
+  const COLOR_LABELS = { green: '绿 · 推荐', yellow: '黄 · 待复核', red: '红 · 暂缓' };
+  const COLOR_RANK = { green: 0, yellow: 1, red: 2 };
+
+  let SNAP = null;
+  let FILTERED_FACTORS = [];
+  const state = {
+    q: '', color: '', region: '', category: '', verified: '', sort: 'newest',
+    page: 1, pageSize: 25,
+    artQ: '', artRegion: '', artStatus: '',
+    gapQ: '',
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(v) {
+    return String(v ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+
+  function safeUrl(u) {
+    const s = String(u || '').trim();
+    if (!/^https?:\/\/[^\s"'<>]+$/i.test(s)) return '';
+    try {
+      const parsed = new URL(s);
+      if (parsed.username || parsed.password) return '';
+      const h = (parsed.hostname || '').toLowerCase();
+      if (!h || h === 'localhost' || /^\d+(?:\.\d+)+$/.test(h) || h.includes(':')) return '';
+      return parsed.href;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function safeColor(c) {
+    return (c === 'green' || c === 'yellow' || c === 'red') ? c : 'yellow';
+  }
+
+  function fmtNum(n) {
+    const x = Number(n || 0);
+    return Number.isFinite(x) ? x.toLocaleString('zh-CN') : '0';
+  }
+
+  function fmtCompact(n) {
+    const x = Number(n || 0);
+    if (x >= 1e8) return (x / 1e8).toFixed(2) + '亿';
+    if (x >= 1e4) return (x / 1e4).toFixed(1) + '万';
+    return fmtNum(x);
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function fmtDur(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m < 60) return `${m}m ${r}s`;
+    return `${Math.floor(m / 60)}h ${m % 60}m`;
+  }
+
+  function sourceLabel(t) {
+    return SOURCE_LABELS[t] || t || '未分类';
+  }
+
+  function copyText(text, btn) {
+    const done = () => {
+      if (!btn) return;
+      const old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = old; }, 1200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, cb) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); cb(); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+
+  function renderHeaderAndKpis(snap) {
+    const s = snap.summary || {};
+    const reg = snap.region_stats || {};
+    const regArt = reg.articles || {};
+    const regFac = reg.factors || {};
+    const cols = snap.factor_colors || { green: 0, yellow: 0, red: 0 };
+
+    const repoHref = safeUrl(snap.repo_url);
+    if (repoHref) $('link-repo').href = repoHref;
+
+    $('meta-line').textContent =
+      `快照更新时间: ${fmtTime(snap.generated_at)} ｜ 脱敏公开展示（无 API Key / 无内网配置）`;
+
+    $('kpi-factors').textContent = fmtNum(s.factors_total);
+    const verPct = s.factors_total ? ((s.factors_verified / s.factors_total) * 100).toFixed(1) : '0.0';
+    $('kpi-verified').textContent = `双核验通过 ${fmtNum(s.factors_verified)} (${verPct}%)`;
+    $('kpi-yield-badge').textContent = `均产 ${Number(s.avg_factors_per_done_article || 0).toFixed(2)} 因子/篇`;
+
+    $('kpi-cn-pct').textContent = `${Number(regFac.cn_pct || 0).toFixed(1)}% 国内`;
+    $('kpi-cn-sub').textContent =
+      `因子: 国内 ${fmtNum(regFac.cn)} / 海外 ${fmtNum(regFac.overseas)} ｜ 文献: 国内 ${Number(regArt.cn_pct || 0).toFixed(1)}%`;
+    $('bar-region').innerHTML =
+      `<div class="bar-seg seg-cn" style="width:${Number(regFac.cn_pct || 0)}%" title="国内因子 ${Number(regFac.cn_pct || 0)}%"></div>` +
+      `<div class="bar-seg seg-ov" style="width:${Number(regFac.overseas_pct || 0)}%" title="海外因子 ${Number(regFac.overseas_pct || 0)}%"></div>`;
+
+    const cTot = (cols.green || 0) + (cols.yellow || 0) + (cols.red || 0);
+    const gPct = cTot ? (cols.green / cTot) * 100 : 0;
+    const yPct = cTot ? (cols.yellow / cTot) * 100 : 0;
+    const rPct = cTot ? (cols.red / cTot) * 100 : 0;
+    $('kpi-green-pct').textContent = `${gPct.toFixed(1)}% 绿灯`;
+    $('bar-colors').innerHTML =
+      `<div class="bar-seg seg-green" data-quick-color="green" style="width:${gPct.toFixed(2)}%" title="绿 ${cols.green}"></div>` +
+      `<div class="bar-seg seg-yellow" data-quick-color="yellow" style="width:${yPct.toFixed(2)}%" title="黄 ${cols.yellow}"></div>` +
+      `<div class="bar-seg seg-red" data-quick-color="red" style="width:${rPct.toFixed(2)}%" title="红 ${cols.red}"></div>`;
+    $('legend-colors').innerHTML =
+      `<button class="legend-btn" data-quick-color="green" type="button"><span class="swatch" style="background:var(--green)"></span>绿 ${fmtNum(cols.green)}</button>` +
+      `<button class="legend-btn" data-quick-color="yellow" type="button"><span class="swatch" style="background:var(--yellow)"></span>黄 ${fmtNum(cols.yellow)}</button>` +
+      `<button class="legend-btn" data-quick-color="red" type="button"><span class="swatch" style="background:var(--red)"></span>红 ${fmtNum(cols.red)}</button>`;
+
+    $('kpi-articles').textContent = `${fmtNum(s.articles_done)} / ${fmtNum(s.articles_total)}`;
+    $('kpi-cache-badge').textContent = `缓存命中 ${Number(s.cache_hit_pct || 0).toFixed(1)}%`;
+    $('kpi-tokens').textContent =
+      `Tokens ${fmtCompact(s.total_tokens)} · 拦截 ${fmtNum(s.blocked_total)} · 算子缺口 ${fmtNum(s.operator_gaps_total)}`;
+
+    $('tab-cnt-factors').textContent = fmtNum((snap.factors || []).length);
+    $('tab-cnt-articles').textContent = fmtNum((snap.recent_articles || []).length);
+    $('tab-cnt-gaps').textContent = fmtNum((snap.operator_gaps || {}).total || 0);
+    $('tab-cnt-runs').textContent = fmtNum((snap.runs || []).length);
+  }
+
+  function renderAnalytics(snap) {
+    // 1. Region yield
+    const ys = snap.yield_stats || {};
+    const cn = ys.cn || { articles_done: 0, factors: 0, factors_per_article: 0 };
+    const ov = ys.overseas || { articles_done: 0, factors: 0, factors_per_article: 0 };
+    const maxDone = Math.max(1, cn.articles_done, ov.articles_done);
+    const maxFac = Math.max(1, cn.factors, ov.factors);
+    $('chart-region-yield').innerHTML = [
+      { label: '国内已读文献', val: `${fmtNum(cn.articles_done)} 篇`, pct: (cn.articles_done / maxDone) * 100, color: 'linear-gradient(90deg,#3b82f6,#22d3ee)', reg: 'cn' },
+      { label: '海外已读文献', val: `${fmtNum(ov.articles_done)} 篇`, pct: (ov.articles_done / maxDone) * 100, color: '#64748b', reg: 'overseas' },
+      { label: '国内入库因子', val: `${fmtNum(cn.factors)} 条 (${Number(cn.factors_per_article||0).toFixed(2)}/篇)`, pct: (cn.factors / maxFac) * 100, color: 'linear-gradient(90deg,#10b981,#22d3ee)', reg: 'cn' },
+      { label: '海外入库因子', val: `${fmtNum(ov.factors)} 条 (${Number(ov.factors_per_article||0).toFixed(2)}/篇)`, pct: (ov.factors / maxFac) * 100, color: '#94a3b8', reg: 'overseas' },
+    ].map((r) => `
+      <div class="hbar-row" data-quick-region="${r.reg}">
+        <div class="hbar-meta"><span>${escapeHtml(r.label)}</span><span>${escapeHtml(r.val)}</span></div>
+        <div class="hbar-bg"><div class="hbar-fill" style="width:${r.pct.toFixed(1)}%;background:${r.color};"></div></div>
+      </div>`).join('');
+
+    const stEntries = Object.entries(snap.source_type_counts || {});
+    $('source-type-tags').innerHTML = stEntries.map(([k, v]) =>
+      `<span class="chip-sm">${escapeHtml(sourceLabel(k))}: ${fmtNum(v)}</span>`
+    ).join('') || '<span class="chip-sm">暂无来源分布</span>';
+
+    // 2. Category bars
+    const cats = Object.entries(snap.category_counts || {});
+    const maxCat = Math.max(1, ...cats.map(([, v]) => v));
+    $('chart-categories').innerHTML = cats.slice(0, 7).map(([name, cnt]) => `
+      <div class="hbar-row" data-quick-cat="${escapeHtml(name)}">
+        <div class="hbar-meta"><span>${escapeHtml(name)}</span><span>${fmtNum(cnt)}</span></div>
+        <div class="hbar-bg"><div class="hbar-fill" style="width:${((cnt / maxCat) * 100).toFixed(1)}%"></div></div>
+      </div>`).join('') || '<div class="empty-state">暂无分类数据</div>';
+
+    // Populate category select
+    const catSel = $('f-category');
+    catSel.innerHTML = '<option value="">全部分类</option>' + cats.map(([k, v]) =>
+      `<option value="${escapeHtml(k)}">${escapeHtml(k)} (${fmtNum(v)})</option>`
+    ).join('');
+
+    // 3. Recent runs SVG chart
+    const runs = (snap.runs || []).slice(0, 15).reverse();
+    const box = $('chart-runs-box');
+    const tip = $('runs-tooltip');
+    if (!runs.length) {
+      box.innerHTML = '<div class="empty-state">暂无跑批记录</div>';
+      return;
+    }
+    const W = 440, H = 160, padL = 28, padR = 12, padT = 14, padB = 24;
+    const innerW = W - padL - padR, innerH = H - padT - padB;
+    const maxArt = Math.max(1, ...runs.map((r) => Number(r.articles_done || 0)));
+    const maxAcc = Math.max(1, ...runs.map((r) => Number(r.factors_accepted || 0)));
+    const step = innerW / runs.length;
+    const barW = Math.max(8, Math.min(20, step * 0.56));
+
+    const pts = [];
+    const bars = runs.map((r, i) => {
+      const cx = padL + step * i + step / 2;
+      const bh = (Number(r.articles_done || 0) / maxArt) * innerH;
+      const by = padT + innerH - bh;
+      const fy = padT + innerH - (Number(r.factors_accepted || 0) / maxAcc) * innerH;
+      pts.push(`${cx.toFixed(1)},${fy.toFixed(1)}`);
+      const lbl = String(r.started_at || '').slice(5, 10);
+      return `
+        <g class="run-bar" data-idx="${i}">
+          <rect x="${(cx - barW / 2).toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, bh).toFixed(1)}" rx="3" fill="rgba(59,130,246,0.55)" />
+          <circle cx="${cx.toFixed(1)}" cy="${fy.toFixed(1)}" r="3.5" fill="#10b981" stroke="#0a0e1a" stroke-width="1.2" />
+          ${(i === 0 || i === runs.length - 1 || i % Math.ceil(runs.length / 4) === 0)
+            ? `<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#627394" font-size="9">${escapeHtml(lbl)}</text>` : ''}
+          <rect x="${(padL + step * i).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${innerH}" fill="transparent" style="cursor:pointer;" />
+        </g>`;
+    }).join('');
+
+    const svg = `
+      <svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none">
+        <line x1="${padL}" y1="${padT + innerH}" x2="${W - padR}" y2="${padT + innerH}" stroke="#1f2d4d" />
+        <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#1f2d4d" stroke-dasharray="3,3" />
+        <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" fill="#627394" font-size="9">${maxArt}</text>
+        <text x="${padL - 4}" y="${padT + innerH}" text-anchor="end" fill="#627394" font-size="9">0</text>
+        <polyline fill="none" stroke="#10b981" stroke-width="1.8" points="${pts.join(' ')}" />
+        ${bars}
+      </svg>`;
+    box.innerHTML = svg;
+    box.appendChild(tip);
+
+    box.querySelectorAll('.run-bar').forEach((g) => {
+      g.addEventListener('mouseenter', (ev) => {
+        const r = runs[Number(g.dataset.idx)];
+        tip.innerHTML =
+          `<div><strong>${escapeHtml(fmtTime(r.started_at))}</strong> · ${escapeHtml(r.model || '-')}</div>` +
+          `<div>完成 ${fmtNum(r.articles_done)} / ${fmtNum(r.articles_attempted)} 篇 · 入库 ${fmtNum(r.factors_accepted)} 因子</div>` +
+          `<div>Tokens ${fmtCompact(r.total_tokens)} · 并发 ${fmtNum(r.max_workers)} · ${escapeHtml(fmtDur(r.wall_seconds))}</div>`;
+        tip.style.display = 'block';
+        const rect = box.getBoundingClientRect();
+        const x = Math.min(rect.width - 210, Math.max(6, ev.clientX - rect.left + 10));
+        tip.style.left = x + 'px';
+        tip.style.top = '8px';
+      });
+      g.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+    });
+  }
+
+  function applyFactorFilters() {
+    const list = (SNAP && SNAP.factors) || [];
+    const q = state.q.trim().toLowerCase();
+    FILTERED_FACTORS = list.filter((f) => {
+      if (state.color && f.status_color !== state.color) return false;
+      if (state.region && f.article_region !== state.region) return false;
+      if (state.category && f.category !== state.category) return false;
+      if (state.verified === '1' && !f.evidence_verified) return false;
+      if (state.verified === '0' && f.evidence_verified) return false;
+      if (q) {
+        const hay = `${f.factor_id} ${f.name_cn} ${f.name_en} ${f.formula_expr} ${f.article_title} ${f.article_institution} ${f.subcategory}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    FILTERED_FACTORS.sort((a, b) => {
+      if (state.sort === 'impact') {
+        const sa = a.team_impact_score == null ? -1 : Number(a.team_impact_score);
+        const sb = b.team_impact_score == null ? -1 : Number(b.team_impact_score);
+        if (sb !== sa) return sb - sa;
+      } else if (state.sort === 'color') {
+        const ca = COLOR_RANK[a.status_color] ?? 9;
+        const cb = COLOR_RANK[b.status_color] ?? 9;
+        if (ca !== cb) return ca - cb;
+      }
+      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    });
+
+    const totalPages = Math.max(1, Math.ceil(FILTERED_FACTORS.length / state.pageSize));
+    if (state.page > totalPages) state.page = totalPages;
+    renderFactorsTable(totalPages);
+  }
+
+  function renderFactorsTable(totalPages) {
+    const start = (state.page - 1) * state.pageSize;
+    const slice = FILTERED_FACTORS.slice(start, start + state.pageSize);
+    const tbody = $('factors-tbody');
+
+    if (!slice.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-state">没有匹配的因子，请调整筛选条件。</td></tr>';
+    } else {
+      tbody.innerHTML = slice.map((f, idx) => {
+        const col = safeColor(f.status_color);
+        const cCls = `color-${col}`;
+        const rCls = f.article_region === 'cn' ? 'region-cn' : 'region-ov';
+        const rLbl = f.article_region === 'cn' ? '国内' : '海外';
+        const verHtml = f.evidence_verified
+          ? '<span class="color-pill tag-ver">已双核验</span>'
+          : '<span class="color-pill tag-unver">待核验</span>';
+        const scoreStr = f.team_impact_score == null ? '—' : Number(f.team_impact_score).toFixed(1);
+        return `
+          <tr class="clickable" data-fidx="${start + idx}">
+            <td><span class="color-pill ${cCls}">${escapeHtml(COLOR_LABELS[col] || col)}</span></td>
+            <td>
+              <div class="fac-name">${escapeHtml(f.name_cn || f.name_en || f.factor_id)}</div>
+              <div class="fac-sub">${escapeHtml(f.category || '未分类')}${f.subcategory ? ' · ' + escapeHtml(f.subcategory) : ''}${f.frequency ? ' · ' + escapeHtml(f.frequency) : ''}</div>
+            </td>
+            <td>
+              <div class="code-cell">
+                <div class="code-expr">${escapeHtml(f.formula_expr || '—')}</div>
+                <button class="copy-btn" type="button" data-copy-idx="${start + idx}">复制</button>
+              </div>
+            </td>
+            <td>
+              <span class="color-pill ${rCls}">${rLbl}</span>
+              <div class="fac-sub">${escapeHtml(sourceLabel(f.article_source_type))}${f.article_institution ? ' · ' + escapeHtml(f.article_institution) : ''}</div>
+            </td>
+            <td>${verHtml}</td>
+            <td class="num">${escapeHtml(scoreStr)}</td>
+            <td style="white-space:nowrap;font-family:var(--mono);font-size:12px;color:var(--muted);">${escapeHtml(fmtTime(f.created_at))}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    $('pager-info').textContent = `当前筛选 ${fmtNum(FILTERED_FACTORS.length)} 条（库内共 ${fmtNum((SNAP.factors || []).length)} 条）`;
+    $('p-num').textContent = `${state.page} / ${totalPages}`;
+    $('p-prev').disabled = state.page <= 1;
+    $('p-next').disabled = state.page >= totalPages;
+  }
+
+  function openFactorDrawer(f) {
+    if (!f) return;
+    const col = safeColor(f.status_color);
+    const cCls = `color-${col}`;
+    const rCls = f.article_region === 'cn' ? 'region-cn' : 'region-ov';
+    $('d-badges').innerHTML =
+      `<span class="color-pill ${cCls}">${escapeHtml(COLOR_LABELS[col] || col)}</span>` +
+      `<span class="color-pill ${rCls}">${f.article_region === 'cn' ? '国内' : '海外'} · ${escapeHtml(sourceLabel(f.article_source_type))}</span>` +
+      `<span class="color-pill ${f.evidence_verified ? 'tag-ver' : 'tag-unver'}">${f.evidence_verified ? '已双核验' : '待核验'}</span>` +
+      `<span class="chip-sm">Trust ${escapeHtml(f.trust_tier || 'C')}</span>`;
+    $('d-title').textContent = f.name_cn || f.name_en || f.factor_id;
+    $('d-sub').textContent = `${f.factor_id}${f.name_en ? ' · ' + f.name_en : ''}`;
+
+    const url = safeUrl(f.article_url);
+    const titleHtml = url
+      ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.article_title || url)} ↗</a>`
+      : escapeHtml(f.article_title || '—');
+
+    $('d-body').innerHTML = `
+      <div class="detail-section">
+        <div class="detail-label" style="display:flex;justify-content:space-between;align-items:center;">
+          <span>标准 DSL 公式</span>
+          <button class="copy-btn" type="button" id="d-copy-formula">复制公式</button>
+        </div>
+        <div class="detail-pre">${escapeHtml(f.formula_expr || '—')}</div>
+        ${f.formula_latex ? `<div class="detail-label" style="margin-top:10px;">LaTeX 原式</div><div class="detail-pre">${escapeHtml(f.formula_latex)}</div>` : ''}
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-label">质量分级与基础属性</div>
+        <div class="kv-grid">
+          <div class="kv-item"><div class="k">分层理由</div><div class="v">${escapeHtml(f.color_reason || '—')}</div></div>
+          <div class="kv-item"><div class="k">团队影响分</div><div class="v">${f.team_impact_score == null ? '—' : escapeHtml(Number(f.team_impact_score).toFixed(2))}</div></div>
+          <div class="kv-item"><div class="k">大类 / 子类</div><div class="v">${escapeHtml(f.category || '—')} / ${escapeHtml(f.subcategory || '—')}</div></div>
+          <div class="kv-item"><div class="k">频率 / 数据源</div><div class="v">${escapeHtml(f.frequency || '—')} / ${escapeHtml(f.data_source || '—')}</div></div>
+          <div class="kv-item"><div class="k">股票池 / 样本期</div><div class="v">${escapeHtml(f.universe || f.coverage || '—')} / ${escapeHtml(f.sample_period || f.history_start || '—')}</div></div>
+          <div class="kv-item"><div class="k">报告 IC / Sharpe</div><div class="v">${escapeHtml(f.ic_reported || '—')} / ${escapeHtml(f.sharpe_reported || '—')}</div></div>
+        </div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-label">逻辑说明与原文证据</div>
+        <div class="kv-item" style="margin-bottom:8px;"><div class="k">因子定义</div><div class="v">${escapeHtml(f.definition || '—')}</div></div>
+        <div class="kv-item" style="margin-bottom:8px;"><div class="k">计算逻辑</div><div class="v">${escapeHtml(f.calc_logic || '—')}</div></div>
+        <div class="kv-item" style="margin-bottom:8px;"><div class="k">经济逻辑 / 假设</div><div class="v">${escapeHtml(f.hypothesis || f.logic_notes || '—')}</div></div>
+        <div class="kv-item" style="margin-bottom:8px;"><div class="k">应用方向 / 注意事项</div><div class="v">${escapeHtml(f.expected_direction || f.application || '—')}${f.cautions ? ' ｜ 注意: ' + escapeHtml(f.cautions) : ''}</div></div>
+        <div class="kv-item"><div class="k">原文证据摘录 ${f.page_ref ? '(页码 ' + escapeHtml(f.page_ref) + ')' : ''}</div><div class="detail-pre" style="margin-top:4px;font-family:var(--sans);">${escapeHtml(f.evidence_quote || f.trust_evidence || '—')}</div></div>
+      </div>
+
+      <div class="detail-section">
+        <div class="detail-label">来源文献</div>
+        <div class="kv-item" style="margin-bottom:6px;"><div class="k">标题</div><div class="v">${titleHtml}</div></div>
+        <div class="kv-grid">
+          <div class="kv-item"><div class="k">机构</div><div class="v">${escapeHtml(f.article_institution || '—')}</div></div>
+          <div class="kv-item"><div class="k">作者</div><div class="v">${escapeHtml(f.article_authors || '—')}</div></div>
+          <div class="kv-item"><div class="k">发表时间</div><div class="v">${escapeHtml(f.article_published || '—')}</div></div>
+          <div class="kv-item"><div class="k">入库时间</div><div class="v">${escapeHtml(fmtTime(f.created_at))}</div></div>
+        </div>
+      </div>`;
+
+    $('d-copy-formula').addEventListener('click', (e) => copyText(f.formula_expr || '', e.currentTarget));
+    $('backdrop').classList.add('open');
+    $('drawer').classList.add('open');
+    $('drawer').setAttribute('aria-hidden', 'false');
+  }
+
+  function renderArticlesTable() {
+    const list = (SNAP && SNAP.recent_articles) || [];
+    const q = state.artQ.trim().toLowerCase();
+    const rows = list.filter((a) => {
+      if (state.artRegion && a.region !== state.artRegion) return false;
+      if (state.artStatus && a.status !== state.artStatus) return false;
+      if (q) {
+        const hay = `${a.title} ${a.institution} ${a.source_type} ${a.work_id}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const tbody = $('articles-tbody');
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无匹配文献</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map((a) => {
+      const url = safeUrl(a.url);
+      const titleHtml = url
+        ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title || a.work_id)} ↗</a>`
+        : escapeHtml(a.title || a.work_id);
+      const stCls = a.status === 'DONE' ? 'color-green' : (a.status === 'FAILED' ? 'color-red' : 'color-yellow');
+      const rCls = a.region === 'cn' ? 'region-cn' : 'region-ov';
+      return `
+        <tr>
+          <td><span class="color-pill ${stCls}">${escapeHtml(a.status)}</span></td>
+          <td>
+            <div class="fac-name">${titleHtml}</div>
+            <div class="fac-sub">${escapeHtml(a.institution || a.work_id || '')}</div>
+          </td>
+          <td><span class="color-pill ${rCls}">${a.region === 'cn' ? '国内' : '海外'}</span> <span class="fac-sub">${escapeHtml(sourceLabel(a.source_type))}</span></td>
+          <td class="num">${fmtNum(a.page_count)}</td>
+          <td class="num">${fmtNum(a.factor_count)}</td>
+          <td class="num">${fmtNum(a.blocked_count)}</td>
+          <td class="num">${fmtCompact(a.tokens)}</td>
+          <td style="white-space:nowrap;font-family:var(--mono);font-size:12px;color:var(--muted);">${escapeHtml(fmtTime(a.updated_at))}</td>
+        </tr>`;
+    }).join('');
+  }
+
+  function renderGaps() {
+    const gaps = (SNAP && SNAP.operator_gaps) || { summary: [], items: [] };
+    const top = (gaps.summary || []).slice(0, 12);
+    const maxCnt = Math.max(1, ...top.map((x) => Number(x.count || 0)));
+    $('gaps-top-bars').innerHTML = top.map((g) => `
+      <div class="hbar-row" data-gap-op="${escapeHtml(g.operator_name)}">
+        <div class="hbar-meta">
+          <span style="font-family:var(--mono);">${escapeHtml(g.operator_name)} <span style="color:var(--dim);font-family:var(--sans);">${escapeHtml(g.suggested_signature || '')}</span></span>
+          <span>${fmtNum(g.count)} 次</span>
+        </div>
+        <div class="hbar-bg"><div class="hbar-fill" style="width:${((g.count / maxCnt) * 100).toFixed(1)}%;background:linear-gradient(90deg,#a78bfa,#3b82f6);"></div></div>
+      </div>`).join('') || '<div class="empty-state">暂无算子缺口</div>';
+
+    const q = state.gapQ.trim().toLowerCase();
+    const items = (gaps.items || []).filter((x) => {
+      if (!q) return true;
+      return `${x.operator_name} ${x.factor_name} ${x.formula_expr} ${x.work_id}`.toLowerCase().includes(q);
+    });
+    const tbody = $('gaps-tbody');
+    tbody.innerHTML = items.length ? items.map((x) => `
+      <tr>
+        <td style="font-family:var(--mono);color:#c4b5fd;font-weight:600;">${escapeHtml(x.operator_name)}</td>
+        <td style="font-family:var(--mono);font-size:12px;color:var(--muted);">${escapeHtml(x.suggested_signature || '—')}</td>
+        <td>${escapeHtml(x.factor_name || '—')}</td>
+        <td><div class="code-expr">${escapeHtml(x.formula_expr || '—')}</div></td>
+        <td style="white-space:nowrap;">${escapeHtml(x.page_ref || '—')}</td>
+        <td style="white-space:nowrap;font-family:var(--mono);font-size:12px;color:var(--muted);">${escapeHtml(fmtTime(x.created_at))}</td>
+      </tr>`).join('') : '<tr><td colspan="6" class="empty-state">暂无匹配算子缺口明细</td></tr>';
+  }
+
+  function renderRunsTable() {
+    const runs = (SNAP && SNAP.runs) || [];
+    const tbody = $('runs-tbody');
+    tbody.innerHTML = runs.length ? runs.map((r) => `
+      <tr>
+        <td style="white-space:nowrap;font-family:var(--mono);font-size:12px;">${escapeHtml(fmtTime(r.started_at))}</td>
+        <td style="font-family:var(--mono);font-size:12px;color:var(--muted);">${escapeHtml(r.run_id)}</td>
+        <td>${escapeHtml(r.model || '—')}</td>
+        <td class="num">${fmtNum(r.max_workers)}</td>
+        <td class="num">${fmtNum(r.articles_done)} / ${fmtNum(r.articles_attempted)}</td>
+        <td class="num">${fmtNum(r.factors_accepted)} / ${fmtNum(r.records_blocked)} / ${fmtNum(r.operator_gaps_found)}</td>
+        <td class="num">${fmtNum(r.total_tokens)}</td>
+        <td class="num">¥${Number(r.total_cost_rmb || 0).toFixed(4)}</td>
+        <td class="num">${escapeHtml(fmtDur(r.wall_seconds))}</td>
+      </tr>`).join('') : '<tr><td colspan="9" class="empty-state">暂无历史批次记录</td></tr>';
+  }
+
+  function exportFilteredCsv() {
+    const cols = [
+      'factor_id','name_cn','name_en','category','subcategory','frequency',
+      'formula_expr','status_color','color_reason','team_impact_score',
+      'evidence_verified','article_region','article_source_type',
+      'article_institution','article_title','article_url','created_at'
+    ];
+    const escCsv = (v) => {
+      let s = String(v ?? '');
+      if (/^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-?\d+(?:\.\d+)?$/.test(s))) {
+        s = "'" + s;
+      }
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = [cols.join(',')].concat(
+      FILTERED_FACTORS.map((f) => cols.map((c) => escCsv(f[c])).join(','))
+    );
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `factors_filtered_${FILTERED_FACTORS.length}.csv`;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function closeOverlays() {
+    $('backdrop').classList.remove('open');
+    $('drawer').classList.remove('open');
+    $('drawer').setAttribute('aria-hidden', 'true');
+    $('guide-modal').classList.remove('open');
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + name));
+  }
+
+  function setQuickColor(color) {
+    state.color = color; state.page = 1;
+    $('f-color-group').querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', p.dataset.color === color));
+    switchTab('factors');
+    applyFactorFilters();
+  }
+
+  function setQuickRegion(region) {
+    state.region = region; state.page = 1;
+    $('f-region-group').querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', p.dataset.region === region));
+    switchTab('factors');
+    applyFactorFilters();
+  }
+
+  function bindEvents() {
+    document.querySelectorAll('.tab-btn').forEach((b) =>
+      b.addEventListener('click', () => switchTab(b.dataset.tab))
+    );
+
+    $('f-search').addEventListener('input', (e) => { state.q = e.target.value; state.page = 1; applyFactorFilters(); });
+    $('f-color-group').addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill');
+      if (!btn) return;
+      setQuickColor(btn.dataset.color || '');
+    });
+    $('f-region-group').addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill');
+      if (!btn) return;
+      setQuickRegion(btn.dataset.region || '');
+    });
+    $('f-category').addEventListener('change', (e) => { state.category = e.target.value; state.page = 1; applyFactorFilters(); });
+    $('f-verified').addEventListener('change', (e) => { state.verified = e.target.value; state.page = 1; applyFactorFilters(); });
+    $('f-sort').addEventListener('change', (e) => { state.sort = e.target.value; state.page = 1; applyFactorFilters(); });
+    $('f-page-size').addEventListener('change', (e) => { state.pageSize = Number(e.target.value) || 25; state.page = 1; applyFactorFilters(); });
+    $('p-prev').addEventListener('click', () => { if (state.page > 1) { state.page--; applyFactorFilters(); } });
+    $('p-next').addEventListener('click', () => { state.page++; applyFactorFilters(); });
+    $('f-reset').addEventListener('click', () => {
+      state.q = ''; state.color = ''; state.region = ''; state.category = ''; state.verified = ''; state.sort = 'newest'; state.page = 1;
+      $('f-search').value = ''; $('f-category').value = ''; $('f-verified').value = ''; $('f-sort').value = 'newest';
+      $('f-color-group').querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', !p.dataset.color));
+      $('f-region-group').querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', !p.dataset.region));
+      applyFactorFilters();
+    });
+    $('f-export-csv').addEventListener('click', exportFilteredCsv);
+
+    $('factors-tbody').addEventListener('click', (e) => {
+      const cbtn = e.target.closest('[data-copy-idx]');
+      if (cbtn) {
+        e.stopPropagation();
+        const item = FILTERED_FACTORS[Number(cbtn.dataset.copyIdx)];
+        if (item) copyText(item.formula_expr || '', cbtn);
+        return;
+      }
+      const tr = e.target.closest('tr[data-fidx]');
+      if (tr) openFactorDrawer(FILTERED_FACTORS[Number(tr.dataset.fidx)]);
+    });
+
+    document.addEventListener('click', (e) => {
+      const qc = e.target.closest('[data-quick-color]');
+      if (qc) { setQuickColor(qc.dataset.quickColor); return; }
+      const qr = e.target.closest('[data-quick-region]');
+      if (qr) { setQuickRegion(qr.dataset.quickRegion); return; }
+      const qcat = e.target.closest('[data-quick-cat]');
+      if (qcat) {
+        state.category = qcat.dataset.quickCat; state.page = 1;
+        $('f-category').value = state.category;
+        switchTab('factors'); applyFactorFilters();
+        return;
+      }
+      const gop = e.target.closest('[data-gap-op]');
+      if (gop) {
+        state.gapQ = gop.dataset.gapOp;
+        $('g-search').value = state.gapQ;
+        renderGaps();
+      }
+    });
+
+    $('a-search').addEventListener('input', (e) => { state.artQ = e.target.value; renderArticlesTable(); });
+    $('a-region').addEventListener('change', (e) => { state.artRegion = e.target.value; renderArticlesTable(); });
+    $('a-status').addEventListener('change', (e) => { state.artStatus = e.target.value; renderArticlesTable(); });
+    $('g-search').addEventListener('input', (e) => { state.gapQ = e.target.value; renderGaps(); });
+    $('g-clear').addEventListener('click', () => { state.gapQ = ''; $('g-search').value = ''; renderGaps(); });
+
+    $('d-close').addEventListener('click', closeOverlays);
+    $('backdrop').addEventListener('click', closeOverlays);
+    $('btn-guide').addEventListener('click', () => {
+      $('backdrop').classList.add('open');
+      $('guide-modal').classList.add('open');
+    });
+    $('guide-close').addEventListener('click', closeOverlays);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeOverlays(); });
+  }
+
+  async function init() {
+    bindEvents();
+    try {
+      const resp = await fetch('./data/snapshot.json?v=' + Date.now(), { cache: 'no-store' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      SNAP = await resp.json();
+      renderHeaderAndKpis(SNAP);
+      renderAnalytics(SNAP);
+      applyFactorFilters();
+      renderArticlesTable();
+      renderGaps();
+      renderRunsTable();
+    } catch (err) {
+      const box = $('error-banner');
+      box.style.display = 'block';
+      box.innerHTML =
+        `<strong>快照加载失败：</strong>${escapeHtml(err && err.message ? err.message : String(err))}<br>` +
+        `如果是直接双击本地 HTML 文件打开（<code>file://</code> 协议会被浏览器拦截 fetch），请在仓库根目录运行 ` +
+        `<code>python -m http.server -d docs 8000</code> 后访问 <code>http://127.0.0.1:8000</code>，或通过 GitHub Pages 链接打开。`;
+      $('meta-line').textContent = '未能加载 ./data/snapshot.json';
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

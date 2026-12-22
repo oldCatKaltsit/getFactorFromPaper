@@ -22,7 +22,14 @@ class ScheduledTests(unittest.TestCase):
         self.db = StateStore(self.root / "state.sqlite")
         self.addCleanup(self.db.close)
         self.cfg = load_config(PACKAGE_ROOT / "config.example.json")
-        self.options = dict(self.cfg["scheduler"], report_hour=0, report_index=False)
+        self.options = dict(
+            self.cfg["scheduler"],
+            report_hour=0,
+            report_index=False,
+            cn_sources_enabled=False,
+            cn_academic_enabled=False,
+            cn_arxiv_enabled=False,
+        )
         self.client = MockLLMClient(latency_ms=1)
         self.runner = FactorMiningRunner(store=self.db, config=self.cfg, client=self.client,
                                          cache_dir=self.root/"cache", output_dir=self.root/"out",

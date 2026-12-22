@@ -1,9 +1,19 @@
 """Filter the public manymore13/report weekly index before fetching report PDFs."""
 import csv
 import io
+import json
 import re
+import threading
 import time
 import urllib.request
+from http.client import HTTPException
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+
+from bs4 import BeautifulSoup
+
 from .source_policy import article_fields
 from .db import sha256_bytes
 
@@ -73,3 +83,270 @@ def refresh(store, folder, cfg):
             if getattr(exc, "code", 0) == 429:
                 break
     return dict(indexed=len(rows), matched=len(matches), review=len(leads), added=added, failed=errors)
+
+
+_TOPICS = re.compile(
+    r"中低频|量化|策略|金工|金融工程|多因子|因子构建|因子挖掘|因子|选股|机器学习选股|"
+    r"量价|动量|反转|波动率|流动性|换手率|行业轮动|风格轮动|轮动|红利|高股息|"
+    r"估值|景气|风格|指数增强|指增|基本面量化|基本面|配置|大类资产|择时|CTA|"
+    r"超额收益|均值回归|拥挤度|ETF组合", re.I)
+_NOISE = re.compile(
+    r"养殖|生猪|猪价|饲料|临床|创新药|药品审批|疫苗|商品期货|原油价格|煤价|钢价|"
+    r"美股市场速览|美股周观点|美股策略|海外市场周报|市场日报|早盘|午盘|收评|盘前|"
+    r"债市|国债|利率债|信用债|可转债周报|外汇|汇率|黄金周报|原油|美联储|非农|"
+    r"CPI数据|PPI数据|宏观周报|流动性周报|央行维护|降准|降息",
+    re.I)
+_QUANT = re.compile(
+    r"金融工程|金工|量化(?!宽松)|多因子|选股|机器学习选股|量价|动量因子|动量策略|反转因子|反转策略|波动率因子|流动性因子|非流动性|"
+    r"换手率|行业轮动|指增|指数增强|基本面量化|因子构建|因子挖掘|(?<!影响)因子|超额收益|CTA", re.I)
+_PDF_URL = re.compile(r"https://pdf\.dfcfw\.com/pdf/H3_(AP\d+)_\d+\.pdf")
+_SINA_ROOT = "https://stock.finance.sina.com.cn/stock/go.php/"
+_SINA_LINK = re.compile(r"(?:^|/)vReport_Show/kind/strategy/rptid/(\d+)/index\.phtml(?:[?#]|$)")
+_READ_LOCK = threading.Lock()
+_NEXT_READ = {}
+_ROUTE_CACHE: dict[str, tuple[bool, float]] = {}
+
+
+def _pace_site(url: str, interval: float = 1.05) -> None:
+    if url.startswith(_SINA_ROOT):
+        site = "sina"
+    elif "eastmoney.com" in url or "dfcfw.com" in url:
+        site = "eastmoney"
+    else:
+        site = urlsplit(url).netloc or "default"
+    with _READ_LOCK:
+        wait = _NEXT_READ.get(site, 0) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _NEXT_READ[site] = time.monotonic() + interval
+
+
+def cn_direct_then_proxy_read(
+    url: str,
+    *,
+    limit: int = 5_000_000,
+    timeout: int = 18,
+    headers: dict[str, str] | None = None,
+    no_redirect: bool = False,
+    retries: int = 3,
+) -> bytes:
+    """Fetch domestic sites direct-first, remembering working route per host with proxy fallback and backoff."""
+    total_attempts = max(1, int(retries))
+    req_headers = headers if headers is not None else {"User-Agent": "FactorResearchBot/1.0"}
+    host = urlsplit(url).netloc or "default"
+    now = time.monotonic()
+    with _READ_LOCK:
+        cached = _ROUTE_CACHE.get(host)
+        start_direct = cached[0] if (cached and cached[1] > now) else True
+    last_exc: Exception | None = None
+    for attempt in range(total_attempts):
+        _pace_site(url, 1.05)
+        use_direct = start_direct if (attempt % 2 == 0) else (not start_direct)
+        req_timeout = min(timeout, 4) if (use_direct and attempt == 0 and total_attempts > 1) else timeout
+        handlers = []
+        if use_direct:
+            handlers.append(urllib.request.ProxyHandler({}))
+        if no_redirect:
+            handlers.append(NoRedirect())
+        request = urllib.request.Request(url, headers=req_headers)
+        try:
+            if handlers:
+                ctx = urllib.request.build_opener(*handlers).open(request, timeout=req_timeout)
+            else:
+                ctx = urllib.request.urlopen(request, timeout=req_timeout)
+            with ctx as response:
+                data = response.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("Source file exceeds size limit")
+                with _READ_LOCK:
+                    _ROUTE_CACHE[host] = (use_direct, time.monotonic() + 600.0)
+                return data
+        except HTTPError as exc:
+            exc.close()
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < total_attempts:
+                last_exc = exc
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise
+        except (URLError, TimeoutError, HTTPException, OSError) as exc:
+            last_exc = exc
+            with _READ_LOCK:
+                _ROUTE_CACHE.pop(host, None)
+            if attempt + 1 < total_attempts:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("unreachable")
+
+
+def _report_read(url, limit=5_000_000):
+    return cn_direct_then_proxy_read(
+        url,
+        limit=limit,
+        timeout=18,
+        headers={"User-Agent": "FactorResearchBot/1.0"},
+        no_redirect=False,
+        retries=3,
+    )
+
+
+def _matches(title, cfg):
+    if _NOISE.search(title) and not _QUANT.search(title):
+        return False
+    keywords = cfg.get("report_keywords") or []
+    return bool(_TOPICS.search(title)) or any(k and k in title for k in keywords)
+
+
+def _archive_report(store, folder, aid, code, kind, title, org, date, url, raw, authors=""):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (aid + (".pdf" if kind == "eastmoney_report" else ".txt"))
+    path.write_bytes(raw)
+    return store.upsert_article(
+        aid, code, kind, title, institution=org, authors=authors, published=date, url=url,
+        local_path=str(path), sha256=sha256_bytes(raw), status="READY",
+        region="cn", source_type="broker_research", priority_weight=3.5)
+
+
+def _eastmoney_pdf(row, qtype):
+    if qtype == 1:
+        code = row.get("infoCode") or ""
+        if not re.fullmatch(r"AP\d+", code):
+            raise ValueError("Invalid Eastmoney infoCode")
+        return code, f"https://pdf.dfcfw.com/pdf/H3_{code}_1.pdf"
+    encoded = row.get("encodeUrl")
+    if not encoded:
+        raise ValueError("Missing Eastmoney encodeUrl")
+    detail = "https://data.eastmoney.com/report/zw_strategy.jshtml?encodeUrl=" + quote(encoded, safe="")
+    match = _PDF_URL.search(_report_read(detail).decode("utf-8", "replace"))
+    if not match:
+        raise ValueError("No public PDF link")
+    return match.group(1), match.group()
+
+
+def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int = 1,
+                         qtype: int = 2, max_downloads: int | None = None,
+                         on_progress=None) -> dict[str, Any]:
+    limit = max_downloads if max_downloads is not None else int(cfg.get("report_downloads", 0))
+    if qtype == 2:
+        url = ("https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2023-01-01"
+               f"&endTime=2027-01-01&pageNo={page}&qType=2")
+    elif qtype == 1:
+        url = (f"https://reportapi.eastmoney.com/report/list?pageNo={page}&pageSize=100"
+               "&qType=1&beginTime=2023-01-01&endTime=2027-01-01")
+    else:
+        raise ValueError("qtype must be 1 or 2")
+    if on_progress:
+        on_progress()
+    rows = json.loads(_report_read(url))["data"] or []
+    matches = [row for row in rows if _matches(row.get("title") or "", cfg)]
+    matches.sort(key=lambda row: not bool(_QUANT.search(row.get("title") or "")))
+    result = dict(received=len(rows), matched=len(matches), added=0, skipped=0,
+                  failed=0, page=page, qtype=qtype)
+    attempts = 0
+    for row in matches:
+        if attempts >= limit:
+            break
+        if on_progress:
+            on_progress()
+        try:
+            code, pdf_url = _eastmoney_pdf(row, qtype)
+            aid = "eastmoney_" + code
+            if store.has_article(aid):
+                result["skipped"] += 1
+                continue
+            attempts += 1
+            raw = _report_read(pdf_url, 30_000_000)
+            if not raw.startswith(b"%PDF"):
+                raise ValueError("Expected PDF")
+            added = _archive_report(
+                store, folder, aid, code, "eastmoney_report", row["title"].strip(),
+                (row.get("orgSName") or "").strip(), (row.get("publishDate") or "")[:10],
+                pdf_url, raw, row.get("researcher") or "")
+            result["added" if added else "skipped"] += 1
+        except (OSError, ValueError, HTTPException) as exc:
+            result["failed"] += 1
+            if isinstance(exc, HTTPError):
+                exc.close()
+                if exc.code in (403, 429):
+                    break
+    return result
+
+
+def _sina_rows(raw):
+    soup = BeautifulSoup(raw.decode("gb18030", "replace"), "html.parser")
+    seen = set()
+    for link in soup.select("a[href]"):
+        match = _SINA_LINK.search(link["href"])
+        if not match or match.group(1) in seen:
+            continue
+        code = match.group(1)
+        title = (link.get("title") or link.get_text(" ", strip=True)).strip()
+        if not title:
+            continue
+        seen.add(code)
+        row = link.find_parent(["tr", "li"]) or link.parent
+        date = re.search(r"20\d\d[-/]\d{1,2}[-/]\d{1,2}", row.get_text(" ", strip=True))
+        org = ""
+        for cell in row.select("td, span, a"):
+            if cell is link or link in cell.descendants:
+                continue
+            name = cell.get_text(" ", strip=True)
+            if re.search(r"证券|期货|研究院|研究所|基金|资管|投资顾问|银行|信托|中金公司", name):
+                org = name
+                break
+            if not org and name and not re.search(r"\d|评级|策略|报告|查看|下载", name):
+                org = name
+        url = _SINA_ROOT + f"vReport_Show/kind/strategy/rptid/{code}/index.phtml"
+        yield code, title, org, date.group() if date else "", url
+
+
+def _sina_body(raw):
+    soup = BeautifulSoup(raw.decode("gb18030", "replace"), "html.parser")
+    body = soup.select_one(".blk_container")
+    if not body:
+        return ""
+    for node in body.select("script,style,noscript,iframe,form,nav,footer,aside"):
+        node.decompose()
+    text = body.get_text("\n", strip=True)
+    if re.search(r"请先登录|登录后(?:查看|阅读)|付费阅读|输入验证码|访问频繁", text):
+        return ""
+    return text
+
+
+def ingest_sina_reports(store, folder: Path, cfg: dict[str, Any], *, page: int = 1,
+                        max_articles: int = 8, on_progress=None) -> dict[str, Any]:
+    if on_progress:
+        on_progress()
+    url = _SINA_ROOT + f"vReport_List/kind/strategy/index.phtml?p={page}"
+    rows = list(_sina_rows(_report_read(url)))
+    matches = [row for row in rows if _matches(row[1], cfg)]
+    result = dict(received=len(rows), matched=len(matches), added=0, skipped=0, failed=0, page=page)
+    attempts = 0
+    for code, title, org, date, url in matches:
+        if attempts >= max_articles:
+            break
+        aid = "sina_" + code
+        if store.has_article(aid):
+            result["skipped"] += 1
+            continue
+        if on_progress:
+            on_progress()
+        attempts += 1
+        try:
+            body = _sina_body(_report_read(url))
+            if len(re.sub(r"\s", "", body)) < 200:
+                result["skipped"] += 1
+                continue
+            raw = (f"Title: {title}\nInstitution: {org}\nDate: {date}\nURL: {url}\n"
+                   f"Evidence Level: public_prose\n\n{body}\n").encode("utf-8")
+            added = _archive_report(store, folder, aid, code, "sina_report", title, org, date, url, raw)
+            result["added" if added else "skipped"] += 1
+        except (OSError, ValueError, HTTPException) as exc:
+            result["failed"] += 1
+            if isinstance(exc, HTTPError):
+                exc.close()
+                if exc.code in (403, 429):
+                    break
+    return result

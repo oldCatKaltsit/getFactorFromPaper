@@ -17,6 +17,21 @@ from .db import StateStore, sha256_bytes, sha256_text
 
 USER_AGENT = "agentParaSearch/1.0 (https://github.com/oldCatKaltsit/getFactorFromPaper; mailto:quant-research@agentmatrix.local)"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+CN_ARXIV_KEYWORDS: list[str] = [
+    "A-share",
+    "CSI 300",
+    "CSI 500",
+    "Chinese stock",
+    "China stock market",
+    "Shanghai Stock Exchange",
+    "Shenzhen Stock Exchange",
+]
+_CN_ARXIV_CATEGORIES: tuple[str, ...] = (
+    "q-fin.PM", "q-fin.ST", "q-fin.TR", "q-fin.CP", "q-fin.GN", "q-fin.RM",
+)
+_CN_ARXIV_FACTOR_TERMS: tuple[str, ...] = (
+    "factor", "return", "alpha", "momentum", "volatility", "portfolio",
+)
 
 
 def _http_get(url: str, timeout: int = 30) -> bytes:
@@ -180,6 +195,135 @@ def ingest_arxiv(
             skipped += 1
 
     return {"added": added, "downloaded": downloaded, "skipped": skipped, "fallback_abstract": failed, "received": len(entries)}
+
+
+def ingest_cn_arxiv(
+    store: StateStore,
+    download_dir: Path,
+    *,
+    keywords: list[str] | None = None,
+    max_results: int = 20,
+    start: int = 0,
+    delay_sec: float = 3.1,
+    on_progress=None,
+) -> dict[str, int]:
+    """Query arXiv q-fin for China/A-share quantitative factor papers (full-text PDF only)."""
+    download_dir.mkdir(parents=True, exist_ok=True)
+    cn_terms = keywords if keywords else CN_ARXIV_KEYWORDS
+    cat_expr = " OR ".join(f"cat:{c}" for c in _CN_ARXIV_CATEGORIES)
+    cn_expr = " OR ".join(f'all:"{k}"' for k in cn_terms)
+    factor_expr = " OR ".join(f'all:"{t}"' for t in _CN_ARXIV_FACTOR_TERMS)
+    search_query = f"({cat_expr}) AND ({cn_expr}) AND ({factor_expr})"
+
+    params = urllib.parse.urlencode(
+        {
+            "search_query": search_query,
+            "start": start,
+            "max_results": max_results,
+            "sortBy": "submittedDate",
+            "sortOrder": "descending",
+        }
+    )
+    api_url = f"https://export.arxiv.org/api/query?{params}"
+    xml_bytes = (
+        _http_get_retry(api_url, timeout=30, retries=2, base_wait=12.0, on_progress=on_progress)
+        if delay_sec > 0
+        else _http_get(api_url, timeout=30)
+    )
+    root = ET.fromstring(xml_bytes)
+
+    if root.tag != "{http://www.w3.org/2005/Atom}feed":
+        raise ValueError("Invalid arXiv response")
+    entries = root.findall("atom:entry", ATOM_NS)
+
+    added = 0
+    downloaded = 0
+    skipped = 0
+    failed = 0
+    skipped_no_pdf = 0
+
+    for entry in entries:
+        if on_progress:
+            on_progress()
+        raw_id = (entry.findtext("atom:id", "", ATOM_NS) or "").strip()
+        m = re.search(r"arxiv\.org/abs/([^\s/]+)", raw_id)
+        arxiv_id = m.group(1) if m else sha256_text(raw_id)[:12]
+        if not m or not re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", arxiv_id):
+            if "api/errors" in raw_id or not m:
+                raise ValueError("arXiv rejected query")
+            continue
+        base_id = re.sub(r"v\d+$", "", arxiv_id)
+        clean_id = re.sub(r"[^A-Za-z0-9._-]", "_", base_id)
+        article_id = f"arxiv_{clean_id}"
+
+        if store.has_article(article_id) or store.has_article(f"cn_arxiv_{clean_id}"):
+            skipped += 1
+            continue
+
+        title = " ".join((entry.findtext("atom:title", "", ATOM_NS) or "").split())
+        published = (entry.findtext("atom:published", "", ATOM_NS) or "")[:10]
+        authors = "; ".join(
+            (a.findtext("atom:name", "", ATOM_NS) or "").strip()
+            for a in entry.findall("atom:author", ATOM_NS)
+        )
+        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+        abs_url = f"https://arxiv.org/abs/{arxiv_id}"
+
+        local_file = download_dir / f"{article_id}.pdf"
+        sha = ""
+        if local_file.is_file() and local_file.stat().st_size > 1000:
+            existing = local_file.read_bytes()
+            if existing[:4] == b"%PDF":
+                sha = sha256_bytes(existing)
+
+        if not sha:
+            try:
+                if delay_sec > 0:
+                    time.sleep(delay_sec)
+                pdf_bytes = _http_get(pdf_url, timeout=45)
+                if pdf_bytes[:4] != b"%PDF":
+                    raise ValueError("Response is not a PDF")
+                part = local_file.with_suffix(".part")
+                part.write_bytes(pdf_bytes)
+                part.replace(local_file)
+                sha = sha256_bytes(pdf_bytes)
+                downloaded += 1
+            except Exception as exc:
+                if getattr(exc, "code", None) == 429:
+                    raise
+                failed += 1
+                skipped_no_pdf += 1
+                continue
+
+        is_new = store.upsert_article(
+            article_id=article_id,
+            work_id=f"arXiv:{arxiv_id}",
+            source_kind="cn_arxiv",
+            region="cn",
+            source_type="cn_academic",
+            priority_weight=1.8,
+            title=title,
+            authors=authors,
+            institution="arXiv q-fin (CN)",
+            published=published,
+            url=abs_url,
+            local_path=str(local_file),
+            sha256=sha,
+            status="READY",
+        )
+        if is_new:
+            added += 1
+        else:
+            skipped += 1
+
+    return {
+        "added": added,
+        "downloaded": downloaded,
+        "skipped": skipped,
+        "failed": failed,
+        "skipped_no_pdf": skipped_no_pdf,
+        "received": len(entries),
+    }
 
 
 def ingest_catalog_seeds(

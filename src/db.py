@@ -11,7 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .source_policy import SOURCE_TYPE_WEIGHTS, article_fields, compute_factor_grade, compute_region_quota
+from .source_policy import (
+    SOURCE_TYPE_WEIGHTS, article_fields, compute_factor_grade, compute_region_quota, is_cn_china_arxiv,
+)
 
 
 def utc_now() -> str:
@@ -29,7 +31,7 @@ def sha256_text(text: str) -> str:
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
-PRAGMA busy_timeout=30000;
+PRAGMA busy_timeout=15000;
 
 CREATE TABLE IF NOT EXISTS articles (
     article_id TEXT PRIMARY KEY,
@@ -144,6 +146,10 @@ CREATE TABLE IF NOT EXISTS runs (
 """
 
 
+_MIGRATE_LOCK = threading.Lock()
+_MIGRATED_CN_ARXIV_DBS: set[str] = set()
+
+
 class StateStore:
     """Thread-safe SQLite store with persistent WAL connection for 50-way concurrency."""
 
@@ -151,7 +157,7 @@ class StateStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.academic_weight = 1.0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -171,8 +177,7 @@ class StateStore:
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.commit()
 
-    @staticmethod
-    def _migrate_policy(conn):
+    def _migrate_policy(self, conn):
         additions = {
             "articles": {"region": "TEXT NOT NULL DEFAULT 'overseas'",
                          "source_type": "TEXT NOT NULL DEFAULT 'academic_paper'",
@@ -191,6 +196,17 @@ class StateStore:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_ast_hash ON factors(ast_hash)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_factors_article ON factors(article_id)")
+        db_key = "" if str(self.db_path) == ":memory:" else str(self.db_path.resolve())
+        should_reclassify = True
+        if db_key:
+            with _MIGRATE_LOCK:
+                should_reclassify = db_key not in _MIGRATED_CN_ARXIV_DBS
+        if should_reclassify:
+            self.reclassify_cn_arxiv_articles(self.db_path.parent / ".cache")
+            if db_key:
+                with _MIGRATE_LOCK:
+                    _MIGRATED_CN_ARXIV_DBS.add(db_key)
         rows = conn.execute("""SELECT article_id, source_kind, title, institution, url, authors
             FROM articles WHERE region='' OR source_type='' OR
             (region='overseas' AND source_type='academic_paper' AND priority_weight=1.0)""").fetchall()
@@ -203,18 +219,74 @@ class StateStore:
             a.region, a.source_type FROM factors f LEFT JOIN articles a USING(article_id)
             WHERE f.color_reason='' AND f.color_manual=0""").fetchall()
         for row in rows:
-            try:
-                meta = json.loads(row["meta_json"])
-            except (ValueError, TypeError):
-                meta = {}
-            if not isinstance(meta, dict):
-                meta = {}
+            meta = self._json_dict(row["meta_json"])
             meta["frequency"] = row["frequency"]
             grade = compute_factor_grade(meta, evidence_verified=bool(row["evidence_verified"]),
                                          article_region=row["region"], article_source_type=row["source_type"])
             conn.execute("""UPDATE factors SET status_color=:status_color, color_reason=:color_reason,
                 team_impact_score=:team_impact_score WHERE factor_id=:factor_id""",
                 dict(grade, factor_id=row["factor_id"]))
+
+    def reclassify_cn_arxiv_articles(self, cache_dir: Path | None = None) -> dict[str, int]:
+        cache_dir = cache_dir or self.db_path.parent / ".cache"
+        counts = dict(articles_updated=0, factors_updated=0)
+        with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("""SELECT article_id, source_kind, title, institution, url, authors,
+                sha256, local_path FROM articles
+                WHERE source_kind IN ('arxiv','cn_arxiv') AND region != 'cn'""").fetchall()
+            for row in rows:
+                excerpt = ""
+                paths = []
+                if row["sha256"] and Path(row["sha256"]).name == row["sha256"]:
+                    paths.append(cache_dir / (row["sha256"] + ".txt"))
+                local = Path(row["local_path"] or "")
+                if local.suffix.lower() == ".txt":
+                    paths.append(local)
+                for path in paths:
+                    try:
+                        with path.open(encoding="utf-8", errors="replace") as file:
+                            excerpt = file.read(3500)
+                        break
+                    except OSError:
+                        continue
+                if row["source_kind"] != "cn_arxiv" and not is_cn_china_arxiv(
+                    row["title"], row["institution"], excerpt, row["authors"]
+                ):
+                    continue
+                fields = article_fields("cn_arxiv", row["title"], row["institution"], row["url"], row["authors"])
+                conn.execute("""UPDATE articles SET region='cn', source_type='cn_academic',
+                    priority_weight=? WHERE article_id=?""", (fields["priority_weight"], row["article_id"]))
+                counts["articles_updated"] += 1
+                factors = conn.execute("""SELECT factor_id, frequency, evidence_verified, color_manual,
+                    meta_json, ir_json FROM factors WHERE article_id=?""", (row["article_id"],)).fetchall()
+                for factor in factors:
+                    ir = self._json_dict(factor["ir_json"])
+                    ir.update(article_region="cn", article_source_type="cn_academic")
+                    if not factor["color_manual"]:
+                        data = dict(ir)
+                        data.pop("team_impact_score", None)
+                        data.update(self._json_dict(factor["meta_json"]))
+                        data["frequency"] = factor["frequency"]
+                        grade = compute_factor_grade(data, evidence_verified=bool(factor["evidence_verified"]),
+                                                     article_region="cn", article_source_type="cn_academic")
+                        ir.update(grade)
+                        conn.execute("""UPDATE factors SET status_color=:status_color, color_reason=:color_reason,
+                            team_impact_score=:team_impact_score WHERE factor_id=:factor_id""",
+                            dict(grade, factor_id=factor["factor_id"]))
+                    conn.execute("UPDATE factors SET ir_json=? WHERE factor_id=?",
+                                 (json.dumps(ir, ensure_ascii=False), factor["factor_id"]))
+                    counts["factors_updated"] += 1
+        return counts
+
+    @staticmethod
+    def _json_dict(raw):
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (ValueError, TypeError):
+            return {}
 
     def close(self) -> None:
         with self._lock:
@@ -232,6 +304,9 @@ class StateStore:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            if self._conn.in_transaction:
+                yield self._conn
+                return
             try:
                 yield self._conn
                 self._conn.commit()
@@ -283,17 +358,19 @@ class StateStore:
                 if dup and dup["article_id"] != article_id:
                     return False
             exists = conn.execute(
-                "SELECT article_id, status FROM articles WHERE article_id = ?",
+                "SELECT local_path, sha256, page_count FROM articles WHERE article_id = ?",
                 (article_id,),
             ).fetchone()
             if exists:
-                if local_path or sha256:
+                if ((local_path and local_path != exists["local_path"])
+                        or (sha256 and sha256 != exists["sha256"])
+                        or (page_count > 0 and page_count != exists["page_count"])):
                     conn.execute(
                         """UPDATE articles
                            SET local_path = COALESCE(NULLIF(?, ''), local_path),
                                sha256 = COALESCE(NULLIF(?, ''), sha256),
                                page_count = CASE WHEN ? > 0 THEN ? ELSE page_count END,
-                               updated_at = ?
+                               updated_at = CASE WHEN status IN ('PENDING','READY') THEN ? ELSE updated_at END
                            WHERE article_id = ?""",
                         (local_path, sha256, page_count, page_count, now, article_id),
                     )
@@ -360,6 +437,26 @@ class StateStore:
             take = max(cn, limit - len(foreign))
             selected = local[:take] + foreign[:max(overseas, limit - len(local))]
             return sorted(selected, key=lambda r: (-r["priority_weight"], r["updated_at"], r["article_id"]))
+
+    def reset_stale_processing(self) -> int:
+        with self.transaction() as conn:
+            return conn.execute("UPDATE articles SET status='READY', updated_at=? WHERE status='PROCESSING'",
+                                (utc_now(),)).rowcount
+
+    def claim_pending_articles(self, limit: int = 1, include_failed: bool = False, retry_limit: int = 3,
+                               domestic_ratio: float | None = None) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            rows = self.fetch_pending_articles(limit, include_failed, retry_limit, domestic_ratio)
+            now = utc_now()
+            for row in rows:
+                row.update(status="PROCESSING", updated_at=now)
+            conn.executemany("""UPDATE articles SET status='PROCESSING', updated_at=:updated_at
+                WHERE article_id=:article_id""", rows)
+            return rows
 
     def insert_factor_ex(
         self,
@@ -502,26 +599,73 @@ class StateStore:
         return counts
 
     def region_stats(self) -> dict[str, Any]:
-        stats = {key: dict(cn=0, overseas=0) for key in ("all", "done", "pending")}
+        stats = {key: dict(cn=0, overseas=0) for key in ("all", "done", "pending", "today")}
         types = dict.fromkeys(SOURCE_TYPE_WEIGHTS, 0)
-        kinds = {}
+        kinds: dict[str, int] = {}
+        today_kinds: dict[str, int] = {}
         with self.transaction() as conn:
             for region, status, category, kind, count in conn.execute("""
                     SELECT region,status,source_type,source_kind,COUNT(*) FROM articles
                     GROUP BY region,status,source_type,source_kind"""):
-                stats["all"][region] += count
+                r_key = "cn" if region == "cn" else "overseas"
+                stats["all"][r_key] += count
                 if status == "DONE":
-                    stats["done"][region] += count
+                    stats["done"][r_key] += count
                 elif status in ("PENDING", "READY"):
-                    stats["pending"][region] += count
+                    stats["pending"][r_key] += count
                 types[category] = types.get(category, 0) + count
                 kinds[kind] = kinds.get(kind, 0) + count
+            for region, kind, count in conn.execute("""
+                    SELECT region,source_kind,COUNT(*) FROM articles
+                    WHERE date(created_at,'localtime')=date('now','localtime')
+                    GROUP BY region,source_kind"""):
+                r_key = "cn" if region == "cn" else "overseas"
+                stats["today"][r_key] += count
+                today_kinds[kind] = today_kinds.get(kind, 0) + count
         for group in stats.values():
             total = group["cn"] + group["overseas"]
             group["total"] = total
             for region in ("cn", "overseas"):
                 group[region + "_pct"] = round(100 * group[region] / total, 1) if total else 0.0
-        return dict(stats, by_source_type=types, by_source_kind=kinds)
+        return dict(stats, by_source_type=types, by_source_kind=kinds, today_by_source_kind=today_kinds)
+
+    def yield_stats(self) -> dict[str, Any]:
+        def empty():
+            return {region: dict(articles_done=0, articles_failed=0, articles_skipped=0, factors_count=0)
+                    for region in ("cn", "overseas", "all")}
+
+        totals, today, recent = empty(), empty(), empty()
+        with self.transaction() as conn:
+            rows = conn.execute("""
+                WITH events(region, metric, ts) AS (
+                    SELECT region, CASE status WHEN 'DONE' THEN 'articles_done'
+                        WHEN 'FAILED' THEN 'articles_failed' ELSE 'articles_skipped' END, updated_at
+                    FROM articles WHERE status IN ('DONE','FAILED','SKIPPED','SKIPPED_LOW_SIGNAL')
+                    UNION ALL
+                    SELECT a.region, 'factors_count', f.created_at FROM factors f
+                    JOIN articles a USING(article_id)
+                )
+                SELECT region, metric, count(*),
+                    sum(date(ts,'localtime')=date('now','localtime')),
+                    sum(julianday(ts) >= julianday('now','-30 minutes'))
+                FROM events GROUP BY region, metric""").fetchall()
+        for region, metric, total, day, last in rows:
+            for stats, count in ((totals, total), (today, day), (recent, last)):
+                stats[region][metric] += count or 0
+                stats["all"][metric] += count or 0
+        for stats in (totals, today, recent):
+            for values in stats.values():
+                done, failed = values["articles_done"], values["articles_failed"]
+                values["factors_per_article"] = values["factors_count"] / max(1, done)
+                values["fail_rate"] = failed / max(1, done + failed)
+        window = dict(recent_fail_rate=recent["all"]["fail_rate"])
+        for region in ("cn", "overseas"):
+            values = recent[region]
+            window[region + "_factors"] = values["factors_count"]
+            window[region + "_factors_per_min"] = values["factors_count"] / 30
+            window[region + "_done"] = values["articles_done"]
+            window[region + "_failed"] = values["articles_failed"]
+        return dict(totals, today=today, recent_30m=window)
 
     def record_blocked(
         self,

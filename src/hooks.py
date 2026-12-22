@@ -19,7 +19,7 @@ from .source_policy import compute_factor_grade
 from .db import StateStore, sha256_text
 from .dedup import DedupDecision, FactorDeduplicator
 from .dsl_checker import DSLChecker, DSLValidationResult
-from .parser import ParsedDocument, compact, is_automatic_pair
+from .parser import ParsedDocument, compact, is_automatic_pair, normalize
 
 SCHEMA_ENUMS: dict[str, Any] = json.loads(
     (REGISTRY_DIR / "schema_enums.json").read_text(encoding="utf-8")
@@ -35,6 +35,9 @@ class EvidenceCheckResult:
     quote_matched: bool
     metric_matched: bool | None
     notes: str
+    formula_verified: bool = False
+    strict_verified: bool = False
+    sha256_matched: bool = True
 
 
 def _slugify(text: str, max_len: int = 36) -> str:
@@ -68,25 +71,63 @@ def requires_ocr_review(candidate, doc):
             or (bool(result) and not any(result in compact(pg) for pg in doc.pages)))
 
 
+_PLACEHOLDER_RE = re.compile(r"(?:未知|待核(?:验|实)?|待补充|N/?A|TBD|unknown|none|null|-)[。.]*", re.I)
+_VALUE_RE = re.compile(r"(?:[+-]\s*)?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*%)?")
+_RETURN_LABEL_RE = re.compile(r"多空|分层|年化超额|long[-\s–—]*short|Sharpe|夏普", re.I)
+
+
+def _return_pair(quote: str, metric: str, value: str) -> bool:
+    labels = _RETURN_LABEL_RE.findall(normalize(metric))
+    if not labels or not _VALUE_RE.fullmatch(value):
+        return False
+    key = re.sub(r"[-\s–—]", "", labels[-1]).lower()
+    text = normalize(quote)
+    for match in _RETURN_LABEL_RE.finditer(text):
+        if re.sub(r"[-\s–—]", "", match.group()).lower() != key:
+            continue
+        tail = text[match.end():match.end() + 80]
+        number = _VALUE_RE.search(tail)
+        if not number:
+            continue
+        between = tail[:number.start()]
+        if re.search(r"[;。,]|(?:Rank\s*)?IC(?:IR)?(?![a-z])", between, re.I):
+            continue
+        if any(other != "年化超额" for other in _RETURN_LABEL_RE.findall(between)):
+            continue
+        if compact(number.group()) == value and not re.match(r"[eE][+-]?\d", tail[number.end():]):
+            return True
+    return False
+
+
 def hook_verify_evidence(
     candidate: dict[str, Any],
     doc: ParsedDocument,
+    *,
+    expected_sha256: str = "",
+    strict: bool = False,
 ) -> EvidenceCheckResult:
     """Verify definition_quote and optional IC/ICIR metric against source document."""
+    expected = (expected_sha256 or "").strip().lower()
+    sha256_matched = not expected or expected == (doc.sha256 or "").strip().lower()
+    notes_parts: list[str] = []
+    if not sha256_matched:
+        notes_parts.append("原件SHA256不一致(需重抽)")
     if requires_ocr_review(candidate, doc):
+        notes_parts.append("E_OCR_REVIEW")
         return EvidenceCheckResult(verified=False, quote_matched=False, metric_matched=None,
-                                   notes="E_OCR_REVIEW")
+                                   notes="; ".join(notes_parts), sha256_matched=sha256_matched)
     def_quote = (candidate.get("definition_quote") or "").strip()
     def_page = candidate.get("definition_page")
     res_quote = (candidate.get("result_quote") or "").strip()
     metric = (candidate.get("reported_metric") or "").strip()
-    metric_value = (candidate.get("reported_value") or "").strip()
+    raw_value = candidate.get("reported_value")
+    metric_value = str(raw_value).strip() if raw_value is not None else ""
     factor_name = (candidate.get("name_en") or candidate.get("name_cn") or "").strip()
 
     quote_matched = False
-    notes_parts: list[str] = []
-
-    if def_quote:
+    if _PLACEHOLDER_RE.fullmatch(compact(def_quote)):
+        notes_parts.append("定义引文为占位词")
+    elif def_quote:
         needle = compact(def_quote)
         # Check exact cited page first, then scan all pages for robustness
         if isinstance(def_page, int) and 1 <= def_page <= doc.page_count:
@@ -110,27 +151,51 @@ def hook_verify_evidence(
     else:
         notes_parts.append("模型未返回原文定义引文")
 
+    if quote_matched:
+        for field in ("original", "formula_latex"):
+            anchor = compact(str(candidate.get(field) or ""))
+            if anchor and not _PLACEHOLDER_RE.fullmatch(anchor) and anchor in compact(def_quote):
+                notes_parts.append(f"定义引文包含公式锚点({field})")
+                break
+
     metric_matched: bool | None = None
-    if metric and metric_value:
-        if res_quote:
+    if any(_PLACEHOLDER_RE.fullmatch(compact(s)) for s in (metric, metric_value, res_quote)):
+        metric_matched = False
+        notes_parts.append("指标、数值或结果引文为占位词")
+    elif metric and metric_value:
+        key = re.sub(r"[_-]", "", compact(metric)).upper()
+        value = compact(metric_value)
+        if not res_quote:
+            metric_matched = False
+            notes_parts.append("有指标数值但缺原文结果引文")
+        elif _RETURN_LABEL_RE.search(metric):
+            metric_matched = _return_pair(res_quote, metric, value)
+        elif key in ("IC", "RANKIC") and (
+            not _VALUE_RE.fullmatch(value)
+            or abs(float(value.removesuffix("%"))) > (100 if value.endswith("%") else 1)
+        ):
+            metric_matched = False
+            notes_parts.append("IC数值格式错误或超出合理范围(±1或±100%)")
+        else:
             metric_matched = is_automatic_pair(res_quote, metric, metric_value, factor_name=None)
             if not metric_matched and factor_name:
                 metric_matched = is_automatic_pair(res_quote, metric, metric_value, factor_name=factor_name)
-            notes_parts.append(
-                f"指标核验通过({metric}={metric_value})"
-                if metric_matched
-                else f"指标未通过自动门禁({metric}={metric_value})"
-            )
-        else:
-            metric_matched = False
-            notes_parts.append("有指标数值但缺原文结果引文")
+        notes_parts.append(
+            f"指标核验通过({metric}={metric_value})"
+            if metric_matched
+            else f"指标未通过自动门禁({metric}={metric_value})"
+        )
 
-    verified = quote_matched and (metric_matched is not False)
+    strict_verified = quote_matched and metric_matched is True and sha256_matched
+    verified = quote_matched and metric_matched is not False and sha256_matched
     return EvidenceCheckResult(
-        verified=verified,
+        verified=strict_verified if strict else verified,
         quote_matched=quote_matched,
         metric_matched=metric_matched,
         notes="; ".join(notes_parts),
+        formula_verified=quote_matched,
+        strict_verified=strict_verified,
+        sha256_matched=sha256_matched,
     )
 
 

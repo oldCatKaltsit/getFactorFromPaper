@@ -445,27 +445,52 @@ class TestWebConsole(unittest.TestCase):
         self.assertAlmostEqual(st["target_domestic_ratio"], 0.9)
         self.assertEqual(st["region_stats"]["all"]["cn"], 1)
         self.assertEqual(st["region_stats"]["all"]["overseas"], 2)
+        self.assertEqual(st["region_stats"]["today"]["cn"], 1)
+        self.assertEqual(st["region_stats"]["today"]["overseas"], 2)
+        self.assertIn("overseas_gate", st)
+        self.assertTrue(st["overseas_throttled"])  # 2 overseas >= burst_cap 2 under 9:1
         self.assertEqual(st["factor_colors"]["green"], 1)
 
-        # Config update for domestic_ratio, cn_sources_enabled, academic_weight
+        # Config update for domestic_ratio, cn_sources_enabled, academic_weight + new CN/strict flags
         c_cfg, r_cfg = self._req(
             "/api/config",
-            {"scheduler": {"domestic_ratio": 0.85, "cn_sources_enabled": False, "academic_weight": 0.4}},
+            {
+                "scheduler": {
+                    "domestic_ratio": 0.85,
+                    "cn_sources_enabled": False,
+                    "cn_academic_enabled": False,
+                    "sina_reports_enabled": False,
+                    "eastmoney_api_enabled": False,
+                    "strict_evidence": True,
+                    "overseas_burst_cap": 4,
+                    "cn_max_per_site": 10,
+                    "academic_weight": 0.4,
+                }
+            },
         )
         self.assertEqual(c_cfg, 200)
         cfg = json.loads(r_cfg)["scheduler"]
         self.assertAlmostEqual(cfg["domestic_ratio"], 0.85)
         self.assertFalse(cfg["cn_sources_enabled"])
+        self.assertFalse(cfg["cn_academic_enabled"])
+        self.assertFalse(cfg["sina_reports_enabled"])
+        self.assertFalse(cfg["eastmoney_api_enabled"])
+        self.assertTrue(cfg["strict_evidence"])
+        self.assertEqual(cfg["overseas_burst_cap"], 4)
+        self.assertEqual(cfg["cn_max_per_site"], 10)
         self.assertAlmostEqual(cfg["academic_weight"], 0.4)
 
-        # Invalid domestic_ratio / academic_weight rejected
+        # Invalid domestic_ratio / academic_weight / burst_cap rejected
         self.assertEqual(self._req("/api/config", {"scheduler": {"domestic_ratio": 1.5}})[0], 400)
         self.assertEqual(self._req("/api/config", {"scheduler": {"academic_weight": 5.0}})[0], 400)
+        self.assertEqual(self._req("/api/config", {"scheduler": {"overseas_burst_cap": 99}})[0], 400)
 
-        # Reset cooldown clears next_cn as well
+        # Reset cooldown clears next_cn, next_sina, next_cn_acad, next_snowball as well
         c_rc, r_rc = self._req("/api/control/reset-cooldown", {})
         self.assertEqual(c_rc, 200)
-        self.assertEqual(json.loads(r_rc)["schedule"]["next_cn"], 0)
+        rc_sched = json.loads(r_rc)["schedule"]
+        for key in ("next_cn", "next_sina", "next_cn_acad", "next_snowball"):
+            self.assertEqual(rc_sched[key], 0)
 
         # Filter /api/factors by color and region
         c_g, r_g = self._req("/api/factors?color=green&region=cn")
