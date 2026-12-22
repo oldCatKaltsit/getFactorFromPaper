@@ -15,6 +15,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 
+from .article_filter import classify_article_metadata, is_abstract_only_record
 from .db import sha256_bytes, sha256_text
 
 CN_ACADEMIC_KEYWORDS: list[str] = [
@@ -218,9 +219,12 @@ def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = F
         return "irrelevant"
     if _NOISE.search(title) or (_NOISE.search(abstract) and not _HARD_FACTOR.search(text)):
         return "irrelevant"
+    if not classify_article_metadata(title, summary=abstract, source_kind=kind).keep:
+        return "irrelevant"
     doi = _doi(item.get("doi"))
     aid = "openalex_" + wid
-    if store.has_article(aid) or (doi and store.has_article("crossref_" + sha256_text(doi)[:24])):
+    crossref_id = "crossref_" + sha256_text(doi)[:24] if doi else ""
+    if not store.needs_fulltext_upgrade(aid) or (crossref_id and not store.needs_fulltext_upgrade(crossref_id)):
         return "duplicate"
     authors, institution = _authors(item)
     published = item.get("publication_date") or ""
@@ -242,9 +246,10 @@ def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = F
         category = "abstract_only"
     path.write_bytes(raw)
     domestic = kind != "openalex_reference"
+    status = "UNVERIFIED" if is_abstract_only_record(local_path=str(path), source_kind=kind) else "READY"
     added = store.upsert_article(
         aid, doi or wid, kind, title, authors=authors, institution=institution, published=published,
-        url=url, local_path=str(path), sha256=sha256_bytes(raw), status="READY",
+        url=url, local_path=str(path), sha256=sha256_bytes(raw), status=status,
         region="cn" if domestic else "overseas",
         source_type="cn_academic" if domestic else "academic_paper",
         priority_weight=1.6 if domestic else 0.6,

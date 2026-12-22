@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from .article_filter import classify_article_metadata, is_abstract_only_record
 from .cn_sources import CN_INBOX_CHANNELS
 from .source_policy import article_fields
 from .db import StateStore, sha256_bytes, sha256_text
@@ -116,7 +117,7 @@ def ingest_arxiv(
         base_id = re.sub(r"v\d+$", "", arxiv_id)
         article_id = f"arxiv_{re.sub(r'[^A-Za-z0-9._-]', '_', base_id)}"
 
-        if store.has_article(article_id):
+        if not store.needs_fulltext_upgrade(article_id):
             skipped += 1
             continue
         title = " ".join((entry.findtext("atom:title", "", ATOM_NS) or "").split())
@@ -126,6 +127,11 @@ def ingest_arxiv(
             (a.findtext("atom:name", "", ATOM_NS) or "").strip()
             for a in entry.findall("atom:author", ATOM_NS)
         )
+        if title and not classify_article_metadata(
+            title, summary=summary, source_kind="arxiv"
+        ).keep:
+            skipped += 1
+            continue
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
         abs_url = f"https://arxiv.org/abs/{arxiv_id}"
 
@@ -164,7 +170,7 @@ def ingest_arxiv(
                     )
                     sha = sha256_bytes(abstract_file.read_bytes())
                     local_path = str(abstract_file)
-                    status = "READY"
+                    status = "UNVERIFIED"
                     failed += 1
         else:
             abstract_file.write_text(
@@ -173,7 +179,14 @@ def ingest_arxiv(
             )
             sha = sha256_bytes(abstract_file.read_bytes())
             local_path = str(abstract_file)
-            status = "READY"
+            status = "UNVERIFIED"
+
+        if local_path:
+            status = (
+                "UNVERIFIED"
+                if is_abstract_only_record(local_path=local_path, source_kind="arxiv")
+                else "READY"
+            )
 
         is_new = store.upsert_article(
             article_id=article_id,
@@ -256,16 +269,22 @@ def ingest_cn_arxiv(
         clean_id = re.sub(r"[^A-Za-z0-9._-]", "_", base_id)
         article_id = f"arxiv_{clean_id}"
 
-        if store.has_article(article_id) or store.has_article(f"cn_arxiv_{clean_id}"):
+        if not store.needs_fulltext_upgrade(article_id) or not store.needs_fulltext_upgrade(f"cn_arxiv_{clean_id}"):
             skipped += 1
             continue
 
         title = " ".join((entry.findtext("atom:title", "", ATOM_NS) or "").split())
+        summary = " ".join((entry.findtext("atom:summary", "", ATOM_NS) or "").split())
         published = (entry.findtext("atom:published", "", ATOM_NS) or "")[:10]
         authors = "; ".join(
             (a.findtext("atom:name", "", ATOM_NS) or "").strip()
             for a in entry.findall("atom:author", ATOM_NS)
         )
+        if title and not classify_article_metadata(
+            title, summary=summary, source_kind="cn_arxiv"
+        ).keep:
+            skipped += 1
+            continue
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
         abs_url = f"https://arxiv.org/abs/{arxiv_id}"
 

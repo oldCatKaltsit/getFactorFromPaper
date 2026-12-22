@@ -364,7 +364,7 @@ class TestWebConsole(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Configure API pool of 50 total workers, default 5 scouts -> 5 scouts + 45 readers = 50 total
+        # Configure independent pools: default 30 search workers + 50 reader agents = 80 total
         c_pool, _ = self._req("/api/config", {"console_defaults": {"engine": "API", "workers": 50}})
         self.assertEqual(c_pool, 200)
         code, raw = self._req("/api/agents")
@@ -373,9 +373,9 @@ class TestWebConsole(unittest.TestCase):
         self.assertEqual(act["summary"]["busy_count"], 2)
         self.assertEqual(act["summary"]["scouting_count"], 2)
         self.assertTrue(act["summary"]["scouting"])
-        self.assertEqual(act["summary"]["scout_total"], 5)
-        self.assertEqual(act["summary"]["reader_total"], 45)
-        self.assertEqual(act["summary"]["total_agents"], 50)
+        self.assertEqual(act["summary"]["scout_total"], 30)
+        self.assertEqual(act["summary"]["reader_total"], 50)
+        self.assertEqual(act["summary"]["total_agents"], 80)
         # Timeline should merge legacy scout-net JSONL event (mapped to scout-arxiv) and agent-01 SQLite telemetry
         ids_in_tl = {e["agent_id"] for e in act["timeline"]}
         self.assertIn("scout-arxiv", ids_in_tl)
@@ -388,7 +388,7 @@ class TestWebConsole(unittest.TestCase):
         self.assertIn("agent_activity", st)
         self.assertTrue(st["agent_activity"]["summary"]["scouting"])
 
-        # Update scout_workers to 10 inside 50-agent pool -> 10 scouts + 40 readers = STILL 50 total!
+        # Update scout_workers to 10 independently -> 10 workers + 50 reader agents = 60 total
         code_sw, raw_sw = self._req("/api/config", {"scheduler": {"scout_workers": 10, "continuous_search": True}})
         self.assertEqual(code_sw, 200)
         self.assertEqual(json.loads(raw_sw)["scheduler"]["scout_workers"], 10)
@@ -396,10 +396,10 @@ class TestWebConsole(unittest.TestCase):
         self.assertEqual(c_ag10, 200)
         ag10 = json.loads(r_ag10)
         self.assertEqual(ag10["summary"]["scout_total"], 10)
-        self.assertEqual(ag10["summary"]["reader_total"], 40)
-        self.assertEqual(ag10["summary"]["total_agents"], 50)
-        # Out-of-bounds scout_workers rejected
-        c_bad, _ = self._req("/api/config", {"scheduler": {"scout_workers": 25}})
+        self.assertEqual(ag10["summary"]["reader_total"], 50)
+        self.assertEqual(ag10["summary"]["total_agents"], 60)
+        # Out-of-bounds scout_workers (>50) rejected
+        c_bad, _ = self._req("/api/config", {"scheduler": {"scout_workers": 51}})
         self.assertEqual(c_bad, 400)
 
     def test_region_ratio_factor_colors_and_corrupt_status_resilience(self) -> None:

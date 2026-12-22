@@ -174,7 +174,7 @@ class ProcessManager:
                     workers = max(1, min(2, int(workers)))
                     cmd.append("--dsh")
                 else:
-                    workers = max(1, min(50, int(workers)))
+                    workers = max(1, min(60, int(workers)))
                 if offline:
                     cmd.append("--offline")
                 cmd.extend(
@@ -311,9 +311,9 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
     budget = {**base.get("budget", {}), **cur.get("budget", {})}
     scheduler = {**base.get("scheduler", {}), **cur.get("scheduler", {})}
     console = {
-        "engine": "DSH",
-        "workers": 2,
-        "limit": 15,
+        "engine": "API",
+        "workers": 50,
+        "limit": 50,
         "interval": 60,
         "duration_minutes": 120,
         **cur.get("console_defaults", {}),
@@ -338,7 +338,9 @@ def read_safe_settings(config_path: Path, example_path: Path) -> dict[str, Any]:
             "report_downloads": int(scheduler.get("report_downloads", 0)),
             "report_index": bool(scheduler.get("report_index", True)),
             "continuous_search": bool(scheduler.get("continuous_search", False)),
-            "scout_workers": max(1, min(20, int(scheduler.get("scout_workers", 5)))),
+            "scout_workers": max(1, min(50, int(scheduler.get("search_workers", scheduler.get("scout_workers", 30)) or 30))),
+            "search_workers": max(1, min(50, int(scheduler.get("search_workers", scheduler.get("scout_workers", 30)) or 30))),
+            "agent_workers": max(1, min(60, int(scheduler.get("agent_workers", console.get("workers", 50)) or 50))),
             "retries": int(scheduler.get("retries", 3)),
             # 2026-12-21 meeting feedback: domestic:overseas article mix (default 9:1)
             "domestic_ratio": round(_clamp_float(scheduler.get("domestic_ratio", 0.9), 0.0, 1.0, 0.9), 4),
@@ -431,8 +433,13 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
         sched["report_index"] = bool(s_in["report_index"])
     if "continuous_search" in s_in:
         sched["continuous_search"] = bool(s_in["continuous_search"])
-    if "scout_workers" in s_in:
-        sched["scout_workers"] = _num(s_in["scout_workers"], 1, 20, "scout_workers", as_int=True)
+    if "scout_workers" in s_in or "search_workers" in s_in:
+        sw_raw = s_in["search_workers"] if "search_workers" in s_in else s_in["scout_workers"]
+        sw_val = _num(sw_raw, 1, 50, "search_workers", as_int=True)
+        sched["scout_workers"] = sw_val
+        sched["search_workers"] = sw_val
+    if "agent_workers" in s_in:
+        sched["agent_workers"] = _num(s_in["agent_workers"], 1, 60, "agent_workers", as_int=True)
     if "retries" in s_in:
         sched["retries"] = _num(s_in["retries"], 0, 10, "retries", as_int=True)
     if "domestic_ratio" in s_in:
@@ -460,8 +467,11 @@ def save_safe_settings(config_path: Path, example_path: Path, payload: dict[str,
             raise ValueError("engine 仅支持 DSH 或 API")
         cdef["engine"] = eng
     if "workers" in c_in:
-        max_w = 2 if cdef.get("engine", "DSH") == "DSH" else 50
+        max_w = 2 if cdef.get("engine", "API") == "DSH" else 60
         cdef["workers"] = _num(c_in["workers"], 1, max_w, "workers", as_int=True)
+        if cdef.get("engine", "API") != "DSH" and "agent_workers" not in s_in:
+            sched["agent_workers"] = cdef["workers"]
+            data["scheduler"] = sched
     if "limit" in c_in:
         cdef["limit"] = _num(c_in["limit"], 1, 200, "limit", as_int=True)
     if "interval" in c_in:
@@ -562,14 +572,21 @@ def _recent_agent_calls(db_path: Path):
 def _agent_display_name(agent_id: str) -> str:
     if agent_id.startswith("scout-cn-acad-"):
         return "国内高校/顶刊 " + agent_id.removeprefix("scout-cn-acad-")
+    if agent_id.startswith("scout-cn_academic-"):
+        return "国内高校/顶刊 " + agent_id.removeprefix("scout-cn_academic-")
     if agent_id.startswith("scout-crossref-"):
         return "海外 Crossref " + agent_id.removeprefix("scout-crossref-")
     return {
         "scout-eastmoney": "东财研报",
         "scout-eastmoney-2": "东财行业金工",
         "scout-cn-arxiv": "arXiv 中国/A股",
+        "scout-cn_arxiv": "arXiv 中国/A股",
         "scout-sina": "新浪研报",
         "scout-cn-fund": "国内私募/好买",
+        "scout-cn_funds": "国内私募/好买",
+        "scout-cn_academic": "国内高校/顶刊",
+        "scout-cn_journal": "国内核心期刊",
+        "scout-snowball": "引文滚雪球",
         "scout-local": "本地投递/BibTeX",
         "scout-arxiv": "海外 arXiv",
     }.get(agent_id, agent_id)
@@ -582,7 +599,7 @@ def collect_agent_activity(
     proc_info,
     *,
     active_articles=None,
-    scout_workers=5,
+    scout_workers=30,
     total_workers=50,
     domestic_ratio=0.9,
 ):
@@ -592,7 +609,7 @@ def collect_agent_activity(
     reader_ids = [f"agent-{i:02d}" for i in range(1, eff_readers + 1)]
     ids = scout_ids + reader_ids
     counts = dict.fromkeys(ids, 0)
-    all_known_readers = {f"agent-{i:02d}" for i in range(1, 51)}
+    all_known_readers = {f"agent-{i:02d}" for i in range(1, 61)}
     live = {}
     snapshot = _live_snapshot(runs_dir / "agent_live.json")
     agents = snapshot.get("agents")
@@ -692,7 +709,8 @@ def collect_agent_activity(
     return {
         "live": list(live.values()), "roster": roster, "timeline": timeline,
         "summary": dict(busy_count=len(live), total_agents=len(ids),
-                        total_workers=max(1, min(50, int(total_workers or 1))),
+                        total_workers=len(scout_set),
+                        agent_total=len(ids) - len(scout_set),
                         scout_total=len(scout_set),
                         reader_total=len(ids) - len(scout_set),
                         scouting=scouting_count > 0, scouting_count=scouting_count,
@@ -1414,10 +1432,15 @@ def collect_status_snapshot(
         proc_info["pid"] = file_status.get("pid")
         proc_info["engine"] = "DSH" if file_status.get("model") == "dsh-headless" else "API"
         proc_info["workers"] = int(((file_status.get("sources") or {}).get("batch") or {}).get("max_workers") or (2 if proc_info["engine"] == "DSH" else 5))
-        proc_info["max_engine_workers"] = 2 if proc_info["engine"] == "DSH" else 50
+        proc_info["max_engine_workers"] = 2 if proc_info["engine"] == "DSH" else 60
 
-    pool_total = int(proc_info.get("workers") or 0) if proc_info.get("running") else int(settings["console_defaults"]["workers"])
-    pool_total = max(1, min(50, pool_total))
+    live_readers = int(file_status.get("reader_workers") or 0) if proc_info.get("running") else 0
+    pool_total = (
+        live_readers
+        or (int(proc_info.get("workers") or 0) if proc_info.get("running") else 0)
+        or int(settings["scheduler"].get("agent_workers") or settings["console_defaults"]["workers"])
+    )
+    pool_total = max(1, min(60, pool_total))
     scouts, readers = split_agent_pool(pool_total, settings["scheduler"]["scout_workers"])
 
     def status_count(key: str, default: int = 0) -> int:
@@ -1864,7 +1887,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="btnOneClick" class="primary" onclick="oneClickStart()" title="清除搜索冷却、保存当前配置并立即启动双引擎">🚀 一键启动</button>
       <button id="btnStart" onclick="startRun()">▶ 保存并启动</button>
       <button id="btnStop" class="danger" onclick="stopRun()">■ 优雅暂停</button>
-      <button onclick="openScoutModal()">🔍 找论文 Agent <span id="btnScoutCnt" style="font-family:var(--mono);opacity:.85;">(5)</span></button>
+      <button onclick="openScoutModal()">🔧 调整 Worker 数量 <span id="btnScoutCnt" style="font-family:var(--mono);opacity:.85;">(30)</span></button>
       <button onclick="openFactorLib('factors')">📚 查看因子库 <span id="btnLibCnt" style="font-family:var(--mono);opacity:.85;">(0)</span></button>
       <button onclick="collectOnce()">↓ 仅联网采集一轮</button>
       <button onclick="resetCooldown()">↻ 清除搜索冷却</button>
@@ -2092,13 +2115,22 @@ INDEX_HTML = r"""<!doctype html>
           <div>
             <label for="engine">执行引擎</label>
             <select id="engine" onchange="onEngineChange()">
-              <option value="DSH">DSH 本机内置 (1214, 1-2并发)</option>
-              <option value="API">DeepSeek API / 本地1214 (1-50并发)</option>
+              <option value="DSH">DSH 本机内置 (1214, 1-2 Agent)</option>
+              <option value="API">DeepSeek API / 本地1214 (1-60 Agent)</option>
             </select>
           </div>
           <div>
-            <label for="workers">并发 Worker 数</label>
-            <input id="workers" type="number" step="1" min="1" max="50" />
+            <label for="workers">并发 Agent 数（阅读抽取，默认 50）</label>
+            <input id="workers" type="number" step="1" min="1" max="60" value="50" />
+          </div>
+        </div>
+        <div class="form-row" style="margin-top:8px;">
+          <div>
+            <label for="search_workers_input">并发 Worker 数（搜索采集，默认 30，不占 Agent 数）</label>
+            <input id="search_workers_input" type="number" step="1" min="1" max="50" value="30" oninput="scoutWorkersConfigured=Math.max(1,Math.min(50,parseInt(this.value,10)||30));$('btnScoutCnt').textContent='('+scoutWorkersConfigured+')';" />
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <span style="font-size:11.5px;color:var(--muted);line-height:1.45;">Agent 专职读文章扒因子，Worker 专职搜文章下载；两池独立并行，互不扣减名额。</span>
           </div>
         </div>
       </div>
@@ -2235,19 +2267,19 @@ INDEX_HTML = r"""<!doctype html>
     <div class="stack">
       <div class="card" id="agentsPanel">
         <h2 class="sec-title">
-          <span>🤖 Agent 状态与活动轨迹</span>
+          <span>🤖 Agent / Worker 状态与活动轨迹</span>
           <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="pill" id="agentSummary"></span>
-            <button type="button" style="padding:3px 9px;font-size:12px;" onclick="openScoutModal()">🔍 调找论文数量</button>
+            <button type="button" style="padding:3px 9px;font-size:12px;" onclick="openScoutModal()">🔧 调整 Worker 数量</button>
           </span>
         </h2>
         <div class="seg-tabs">
           <button class="seg-tab active" data-view="all">全部动态</button>
           <button class="seg-tab" data-view="busy">正在忙 (<span id="agentBusy">0</span>)</button>
-          <button class="seg-tab" data-view="scout">找文章 (scout)</button>
-          <button class="seg-tab" data-view="read">读论文 (agents)</button>
+          <button class="seg-tab" data-view="scout">搜索 Worker</button>
+          <button class="seg-tab" data-view="read">阅读 Agent</button>
         </div>
-        <div id="agentRoster" aria-label="Agent 名册"></div>
+        <div id="agentRoster" aria-label="Agent 与 Worker 名册"></div>
         <button class="seg-tab" id="agentClear" hidden>清除筛选</button>
         <div class="art-list" id="agentTimeline" aria-label="过去与现在活动时间线"></div>
       </div>
@@ -2308,44 +2340,44 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </div>
 
-<!-- Scout Workers Adjuster Modal -->
+<!-- Search Workers Adjuster Modal -->
 <div id="scoutModal" class="modal-backdrop" onclick="if (event.target === this) closeScoutModal()">
-  <div class="modal" style="width:min(640px,100%);height:auto;max-height:88vh;" role="dialog" aria-modal="true" aria-label="分配找论文与读论文 Agent 比例">
+  <div class="modal" style="width:min(640px,100%);height:auto;max-height:88vh;" role="dialog" aria-modal="true" aria-label="调整搜索 Worker 数量">
     <div class="modal-head">
-      <h2>🔍 分配找论文 / 读论文 Agent 比例</h2>
+      <h2>🔧 调整搜索 Worker 数量（不占 Agent 总数）</h2>
       <button type="button" class="danger" onclick="closeScoutModal()">✕ 关闭</button>
     </div>
     <div style="padding:18px 20px;overflow:auto;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;">
-        <label for="scoutRange" style="margin:0;color:var(--text);font-size:13.5px;font-weight:600;" id="scoutPoolTitle">总并发池 50 个 Agent 中的找论文名额</label>
-        <input id="scout_workers_modal" type="number" min="1" max="20" step="1" style="width:84px;text-align:center;font-size:15px;font-weight:700;" oninput="syncScoutPreview(this.value)" />
+        <label for="scoutRange" style="margin:0;color:var(--text);font-size:13.5px;font-weight:600;" id="scoutPoolTitle">独立搜索 Worker 数量（1 ~ 50，不扣减阅读 Agent）</label>
+        <input id="scout_workers_modal" type="number" min="1" max="50" step="1" style="width:84px;text-align:center;font-size:15px;font-weight:700;" oninput="syncScoutPreview(this.value)" />
       </div>
-      <input id="scoutRange" type="range" min="1" max="20" step="1" value="5" style="width:100%;accent-color:var(--accent);cursor:pointer;" oninput="syncScoutPreview(this.value)" />
-      <!-- Visual 2-Segment Pool Split Bar -->
+      <input id="scoutRange" type="range" min="1" max="50" step="1" value="30" style="width:100%;accent-color:var(--accent);cursor:pointer;" oninput="syncScoutPreview(this.value)" />
+      <!-- Visual 2-Pool Overview Bar -->
       <div style="margin:12px 0 6px;">
         <div class="ctx-track" style="height:14px;">
-          <div class="ctx-seg" id="splitScoutSeg" style="width:10%;background:#38bdf8;"></div>
-          <div class="ctx-seg" id="splitReaderSeg" style="width:90%;background:#22c55e;"></div>
+          <div class="ctx-seg" id="splitScoutSeg" style="width:37.5%;background:#38bdf8;"></div>
+          <div class="ctx-seg" id="splitReaderSeg" style="width:62.5%;background:#22c55e;"></div>
         </div>
         <div class="legend" style="margin-top:6px;">
-          <span class="lg-item"><i class="lg-dot" style="background:#38bdf8"></i><span id="splitScoutLabel">找论文 5 个</span></span>
-          <span class="lg-item"><i class="lg-dot" style="background:#22c55e"></i><span id="splitReaderLabel">读论文扒因子 45 个</span></span>
-          <span id="splitTotalLabel" style="font-family:var(--mono);color:var(--text);">合计 50 个 Agent</span>
+          <span class="lg-item"><i class="lg-dot" style="background:#38bdf8"></i><span id="splitScoutLabel">搜索 Worker 30 个</span></span>
+          <span class="lg-item"><i class="lg-dot" style="background:#22c55e"></i><span id="splitReaderLabel">阅读 Agent 50 个（独立）</span></span>
+          <span id="splitTotalLabel" style="font-family:var(--mono);color:var(--text);">合计并发 80（30 Worker + 50 Agent）</span>
         </div>
       </div>
       <div class="presets" style="margin:10px 0 14px;">
-        <span class="chip" onclick="syncScoutPreview(1)">1 找 / 其余读</span>
-        <span class="chip" onclick="syncScoutPreview(3)">3 找 / 其余读</span>
-        <span class="chip" onclick="syncScoutPreview(5)">5 找 / 其余读（推荐）</span>
-        <span class="chip" onclick="syncScoutPreview(10)">10 找 / 其余读</span>
-        <span class="chip" onclick="syncScoutPreview(15)">15 找 / 其余读</span>
-        <span class="chip" onclick="syncScoutPreview(20)">20 找 / 其余读</span>
+        <span class="chip" onclick="syncScoutPreview(5)">5 Worker</span>
+        <span class="chip" onclick="syncScoutPreview(10)">10 Worker</span>
+        <span class="chip" onclick="syncScoutPreview(20)">20 Worker</span>
+        <span class="chip" onclick="syncScoutPreview(30)">30 Worker（默认）</span>
+        <span class="chip" onclick="syncScoutPreview(40)">40 Worker</span>
+        <span class="chip" onclick="syncScoutPreview(50)">50 Worker</span>
       </div>
       <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:14px;">
         <div id="scoutAllocSummary" style="font-size:12.5px;color:var(--text);font-weight:600;margin-bottom:8px;"></div>
         <div id="scoutAllocChips" class="pill-row"></div>
         <div style="margin-top:10px;font-size:11.5px;color:var(--muted);line-height:1.5;">
-          采集与阅读共用并发池。采集名额按已保存的国内目标占比分配，海外达到今日配额后暂停抓取。运行中修改后<strong>下轮自动生效</strong>。
+          搜索 Worker 与阅读 Agent 完全独立，<strong>调整 Worker 不会占用或减少 Agent 数量</strong>。单站点内置礼貌限速防 429，运行中修改后<strong>自动热生效</strong>。
         </div>
       </div>
       <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;margin-bottom:14px;">
@@ -2527,43 +2559,42 @@ function tickAgents() {
   });
 }
 
-let scoutWorkersConfigured = 5;
+let scoutWorkersConfigured = 30;
 
 let scoutPlans = {};
 
 function currentPoolTotal() {
   const proc = (lastStatus && lastStatus.process) || {};
-  if (proc.running && Number(proc.workers) > 0) return Math.max(1, Math.min(50, Math.round(Number(proc.workers))));
-  return Math.max(1, Math.min(50, Math.round(Number($('workers').value) || 50)));
+  if (proc.running && Number(proc.workers) > 0) return Math.max(1, Math.min(60, Math.round(Number(proc.workers))));
+  return Math.max(1, Math.min(60, Math.round(Number($('workers').value) || 50)));
 }
 
-function splitPool(totalW, scoutW) {
-  const total = Math.max(1, Math.min(50, Math.round(Number(totalW) || 1)));
-  if (total === 1) return { scouts: 1, readers: 1, total: 1, maxScouts: 1 };
-  const maxScouts = Math.min(20, total - 1);
-  const scouts = Math.max(1, Math.min(maxScouts, Math.round(Number(scoutW) || 1)));
-  return { scouts, readers: total - scouts, total, maxScouts };
+function splitPool(agentCount, searchWorkerCount) {
+  const readers = Math.max(1, Math.min(60, Math.round(Number(agentCount) || 50)));
+  const maxScouts = 50;
+  const scouts = Math.max(1, Math.min(maxScouts, Math.round(Number(searchWorkerCount) || 30)));
+  return { scouts, readers, total: scouts + readers, maxScouts };
 }
 
 function syncScoutPreview(val) {
-  const totalW = currentPoolTotal();
-  const sp = splitPool(totalW, val);
+  const agentCnt = currentPoolTotal();
+  const sp = splitPool(agentCnt, val);
   $('scoutRange').max = sp.maxScouts;
   $('scout_workers_modal').max = sp.maxScouts;
   $('scoutRange').value = sp.scouts;
   $('scout_workers_modal').value = sp.scouts;
-  $('scoutPoolTitle').textContent = `总并发池 ${sp.total} 个 Agent 中的找论文名额（1 ~ ${sp.maxScouts}）`;
+  $('scoutPoolTitle').textContent = `独立搜索 Worker 数量（1 ~ ${sp.maxScouts}，不占 ${sp.readers} 个阅读 Agent 名额）`;
 
-  const sPct = sp.total > 1 ? (sp.scouts / sp.total * 100) : 50;
+  const sPct = sp.total > 0 ? (sp.scouts / sp.total * 100) : 50;
   const rPct = 100 - sPct;
   $('splitScoutSeg').style.width = sPct.toFixed(1) + '%';
   $('splitReaderSeg').style.width = rPct.toFixed(1) + '%';
-  $('splitScoutLabel').textContent = `找论文 ${sp.scouts} 个`;
-  $('splitReaderLabel').textContent = sp.total === 1 ? '读论文 1 个（与找论文串行复用）' : `读论文扒因子 ${sp.readers} 个`;
-  $('splitTotalLabel').textContent = `总池 ${sp.total} 个 Agent`;
+  $('splitScoutLabel').textContent = `搜索 Worker ${sp.scouts} 个`;
+  $('splitReaderLabel').textContent = `阅读 Agent ${sp.readers} 个（独立）`;
+  $('splitTotalLabel').textContent = `合计并发 ${sp.total}（${sp.scouts} Worker + ${sp.readers} Agent）`;
 
   const plan = scoutPlans[sp.scouts] || {};
-  $('scoutAllocSummary').innerHTML = escHtml(`采集通道分配（共 ${sp.scouts} 个名额）`);
+  $('scoutAllocSummary').innerHTML = escHtml(`搜索 Worker 通道分配（共 ${sp.scouts} 个独立 Worker）`);
   $('scoutAllocChips').innerHTML = Object.entries(plan).map(([id, name]) =>
     `<span class="pill" title="${escHtml(id)}" style="color:#7dd3fc;border-color:rgba(56,189,248,.4);">${escHtml(name)}</span>`).join('');
 }
@@ -2590,16 +2621,17 @@ async function applyScoutWorkers() {
   try {
     await api('/api/config', {
       method: 'POST',
-      body: JSON.stringify({ scheduler: { scout_workers: n, continuous_search: cont } }),
+      body: JSON.stringify({ scheduler: { scout_workers: n, search_workers: n, continuous_search: cont } }),
     });
     scoutWorkersConfigured = n;
+    if ($('search_workers_input')) $('search_workers_input').value = n;
     $('continuous_search').checked = cont;
-    $('btnScoutCnt').textContent = `(${n}/${sp.total})`;
+    $('btnScoutCnt').textContent = `(${n})`;
     closeScoutModal();
-    showToast(`✓ 已分配总池 ${sp.total} 个 Agent = ${n} 找论文 + ${sp.readers} 读论文（${cont ? '不间断续搜已开启' : '按间隔搜索'}），下轮自动热生效！`, true);
+    showToast(`✓ 已设置独立搜索 Worker = ${n}（不占 ${sp.readers} 个阅读 Agent，${cont ? '不间断续搜已开启' : '按间隔搜索'}），已热生效！`, true);
     await refreshStatus();
   } catch (e) {
-    showToast('保存找论文 Agent 数量失败: ' + e.message, false);
+    showToast('保存搜索 Worker 数量失败: ' + e.message, false);
   }
 }
 
@@ -2608,11 +2640,11 @@ function renderAgents(data) {
   const {summary, roster, live, timeline} = data;
   const scoutCnt = summary.scouting_count != null ? summary.scouting_count : (summary.scouting ? 1 : 0);
   const scoutTot = summary.scout_total != null ? summary.scout_total : scoutWorkersConfigured;
-  const readTot = summary.reader_total != null ? summary.reader_total : Math.max(1, (summary.total_agents || 50) - scoutTot);
+  const readTot = summary.reader_total != null ? summary.reader_total : currentPoolTotal();
   $('agentSummary').innerHTML = escHtml(
-    '找文章 ' + scoutCnt + '/' + scoutTot + ' · 读论文 ' + summary.reading_count + '/' + readTot +
-    ' · 总忙碌 ' + summary.busy_count + '/' + summary.total_agents);
-  $('btnScoutCnt').textContent = `(${scoutTot}/${summary.total_agents})`;
+    'Worker 搜索 ' + scoutCnt + '/' + scoutTot + ' · Agent 阅读 ' + summary.reading_count + '/' + readTot +
+    ' · 总忙碌 ' + summary.busy_count + '/' + (scoutTot + readTot));
+  $('btnScoutCnt').textContent = `(${scoutTot})`;
   $('agentBusy').innerHTML = escHtml(summary.busy_count);
   $('agentClear').hidden = !selectedAgent;
   $('agentClear').innerHTML = '清除筛选 × ' + escHtml(selectedAgent);
@@ -3429,8 +3461,8 @@ function onEngineChange() {
     w.max = 2;
     if (Number(w.value) > 2) w.value = 2;
   } else {
-    w.max = 50;
-    if (Number(w.value) < 5) w.value = 20;
+    w.max = 60;
+    if (Number(w.value) < 1) w.value = 50;
   }
 }
 
@@ -3496,7 +3528,9 @@ function gatherPayload() {
       continuous_search: !!$('continuous_search').checked,
       pages_auto_push: !!$('pages_auto_push').checked,
       pages_push_interval_min: Math.max(5, Math.min(1440, parseInt($('pages_push_interval_min').value, 10) || 30)),
-      scout_workers: scoutWorkersConfigured,
+      scout_workers: Math.max(1, Math.min(50, parseInt(($('search_workers_input') && $('search_workers_input').value) || scoutWorkersConfigured, 10) || 30)),
+      search_workers: Math.max(1, Math.min(50, parseInt(($('search_workers_input') && $('search_workers_input').value) || scoutWorkersConfigured, 10) || 30)),
+      agent_workers: Math.max(1, Math.min(60, parseInt($('workers').value, 10) || 50)),
     },
     console_defaults: {
       engine: $('engine').value,
@@ -3565,10 +3599,11 @@ async function loadConfig() {
   $('continuous_search').checked = !!cfg.scheduler.continuous_search;
   $('pages_auto_push').checked = !!cfg.scheduler.pages_auto_push;
   $('pages_push_interval_min').value = cfg.scheduler.pages_push_interval_min ?? 30;
-  scoutWorkersConfigured = Number(cfg.scheduler.scout_workers || 5);
+  scoutWorkersConfigured = Number(cfg.scheduler.search_workers || cfg.scheduler.scout_workers || 30);
+  if ($('search_workers_input')) $('search_workers_input').value = scoutWorkersConfigured;
   $('btnScoutCnt').textContent = `(${scoutWorkersConfigured})`;
   $('engine').value = cfg.console_defaults.engine;
-  $('workers').value = cfg.console_defaults.workers;
+  $('workers').value = cfg.scheduler.agent_workers || cfg.console_defaults.workers;
   $('limit').value = cfg.console_defaults.limit;
   $('interval').value = cfg.console_defaults.interval;
   $('duration_minutes').value = cfg.console_defaults.duration_minutes;
@@ -3737,7 +3772,7 @@ async function refreshStatus() {
     $('statusText').textContent = label;
     const dual = $('dualEngineBadge');
     dual.hidden = !(st.dual_engine || st.phase === 'running');
-    dual.textContent = `双引擎并行 · 找文章 ${st.scout_active ?? 0}/${st.scout_workers ?? '—'} · 读论文 ${st.reader_active ?? 0}/${st.reader_workers ?? '—'}`;
+    dual.textContent = `双引擎并行 · Worker 搜索 ${st.scout_active ?? 0}/${st.scout_workers ?? '—'} · Agent 阅读 ${st.reader_active ?? 0}/${st.reader_workers ?? '—'}`;
 
     if (proc.running) {
       const rem = proc.remaining_seconds > 0 ? ` · 剩余 ${Math.ceil(proc.remaining_seconds / 60)} 分钟` : ' · 不限时';
@@ -3888,7 +3923,7 @@ def make_handler(
                 if qs.get("scout_preview") == ["1"]:
                     self._send_json({
                         n: {sid: _agent_display_name(sid) for sid in build_scout_ids(n, scheduler["domestic_ratio"])}
-                        for n in range(1, 21)
+                        for n in range(1, 51)
                     })
                     return
                 try:
@@ -3896,10 +3931,15 @@ def make_handler(
                 except (OSError, ValueError):
                     status = {}
                 pinfo = proc_mgr.info()
-                pool_total = int(pinfo.get("workers") or 0) if pinfo.get("running") else int(safe_cfg["console_defaults"]["workers"])
+                live_readers = int(status.get("reader_workers") or 0) if (isinstance(status, dict) and pinfo.get("running")) else 0
+                pool_total = (
+                    live_readers
+                    or (int(pinfo.get("workers") or 0) if pinfo.get("running") else 0)
+                    or int(scheduler.get("agent_workers") or safe_cfg["console_defaults"]["workers"])
+                )
                 activity = collect_agent_activity(
                     db_path, runs_dir, status if isinstance(status, dict) else {}, pinfo,
-                    scout_workers=scheduler["scout_workers"], total_workers=max(1, min(50, pool_total)),
+                    scout_workers=scheduler["scout_workers"], total_workers=max(1, min(60, pool_total)),
                     domestic_ratio=scheduler["domestic_ratio"],
                 )
                 stats = _empty_region_stats()

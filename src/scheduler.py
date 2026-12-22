@@ -105,50 +105,37 @@ def daily(store, folder, hour, now):
           f'- DSH 会话累计 {totals["dsh_tokens"]:,} tokens，历史字节估算 {totals["legacy_estimate"]:,}，缺用量 {totals["unavailable"]} 次。累计估算 ¥{totals["rmb"]:.4f}。以上为候选，不代表回测结果。\n')
 
 
-def split_agent_pool(total_workers: int, scout_workers: int = 5) -> tuple[int, int]:
-    """Partition total_workers into (scout_count, reader_count) so scout + reader == total_workers (for total >= 2)."""
-    total = max(1, min(50, int(total_workers or 1)))
-    if total == 1:
-        return 1, 1
-    max_scouts = min(20, total - 1)
-    scouts = max(1, min(max_scouts, int(scout_workers or 1)))
-    readers = total - scouts
-    return scouts, readers
+def split_agent_pool(total_workers: int, requested_scouts: int = 30) -> tuple[int, int]:
+    """Return independent (search workers, reader agents) limits."""
+    agents = max(1, min(60, int(total_workers or 50)))
+    search_workers = max(1, min(50, int(requested_scouts or 30)))
+    return search_workers, agents
 
 
-def build_scout_ids(scout_workers: int = 5, domestic_ratio: float = 0.9) -> list[str]:
-    """Return active scout agent IDs (len == scout_workers, 1..20), prioritizing domestic channels when domestic_ratio >= 0.6."""
-    n = max(1, min(20, int(scout_workers or 5)))
+def build_scout_ids(scout_workers: int = 30, domestic_ratio: float = 0.9) -> list[str]:
+    """Allocate unique search IDs, scaling channels with independent keyword cursors."""
+    n = max(1, min(50, int(scout_workers or 30)))
     ratio = min(1.0, max(0.0, float(domestic_ratio)))
-    if ratio >= 0.99:
-        ids = ["scout-eastmoney", "scout-eastmoney-2", "scout-sina",
-               "scout-cn-fund", "scout-cn-arxiv", "scout-local"]
-        return ids[:n] + [f"scout-cn-acad-{i}" for i in range(1, n - len(ids) + 1)]
-    if n == 1:
-        return ["scout-arxiv"]
+    overseas = 0 if ratio >= 0.99 else compute_region_quota(n, ratio)[1]
     if ratio < 0.6:
-        if n <= 4:
-            ids = ["scout-arxiv", "scout-crossref-1"]
-            if n == 4:
-                ids.append("scout-crossref-2")
-            if n >= 3:
-                ids.append("scout-eastmoney")
-            return ids
-        return ["scout-arxiv", "scout-eastmoney", "scout-local"] + [
-            f"scout-crossref-{i}" for i in range(1, n - 2)
-        ]
-    # Domestic-majority scout pool (e.g. 9:1): keep 1 arXiv + 1..2 Crossref, allocate all remaining slots to CN channels
-    ids = ["scout-arxiv", "scout-eastmoney", "scout-cn-arxiv", "scout-sina", "scout-cn-fund", "scout-local"]
-    if n >= 7 and compute_region_quota(n, ratio)[1] >= 2:
-        ids.append("scout-crossref-1")
-    return ids[:n] + [f"scout-cn-acad-{i}" for i in range(1, n - len(ids) + 1)]
+        overseas = max(min(n, 2), overseas)
+    domestic = n - overseas
+    cn = ["scout-eastmoney", "scout-sina", "scout-cn_funds", "scout-cn_academic",
+          "scout-cn-arxiv", "scout-cn_journal", "scout-local", "scout-eastmoney-2",
+          "scout-snowball"][:domestic]
+    for i in range(domestic - len(cn)):
+        cn.append(f"scout-cn_academic-{i + 2}")
+    abroad = ["scout-arxiv"] if overseas else []
+    abroad.extend(f"scout-crossref-{i}" for i in range(1, overseas))
+    return cn + abroad if ratio >= 0.6 else abroad + cn
 
 
 class Scheduler:
     def __init__(self, runner, folder, settings, offline=False, inbox=None, config_path=None):
         self.collect_only = False
         self.runner = runner
-        self.total_workers = max(1, min(50, int(getattr(runner, "max_workers", 1) or 1)))
+        self.total_workers = max(1, min(60, int(getattr(runner, "max_workers", 50) or 50)))
+        self._dsh = runner.config.get('provider', {}).get('name') == 'dsh-headless'
         self.activity = getattr(runner, "activity", None) or AgentActivityTracker(folder)
         self.runner.stop_file = folder / 'STOP'
         self.store = runner.store
@@ -167,7 +154,7 @@ class Scheduler:
         self._dual_engine = False
         self.scout_active = 0
         self._cooldowns = {}
-        self._effective_scouts = 1
+        self._search_settings = None
         self.overseas_gate: dict = {"allow_overseas": True, "allowed_overseas": 2, "today_cn": 0, "today_overseas": 0, "reason": ""}
         self._last_pages_push = 0.0
         self._last_pages_sig: tuple[int, int] | None = None
@@ -175,9 +162,18 @@ class Scheduler:
         self._apply_worker_split()
 
     def _apply_worker_split(self):
-        scouts, readers = split_agent_pool(self.total_workers, self.settings.get("scout_workers", 5))
-        self._effective_scouts = scouts
-        self.runner.max_workers = readers
+        search_target = self.settings.get("search_workers", self.settings.get("scout_workers", 30))
+        agent_target = int(self.settings.get("agent_workers", self.total_workers) or 0)
+        if agent_target <= 0:
+            agent_target = self.total_workers
+        if self._dsh:
+            agent_target = min(2, agent_target)
+        scouts, readers = split_agent_pool(agent_target, search_target)
+        with self._lock:
+            self.settings.update(scout_workers=scouts, search_workers=scouts)
+            self._effective_scouts = scouts
+            self.runner.max_workers = readers
+            self.total_workers = readers
         self.store.academic_weight = self.settings.get('academic_weight', 0.6)
         self.runner.config.setdefault('scheduler', {})['domestic_ratio'] = self.settings.get('domestic_ratio', 0.9)
         self.runner.config.setdefault('scheduler', {})['strict_evidence'] = bool(self.settings.get('strict_evidence', False))
@@ -192,12 +188,28 @@ class Scheduler:
         sched = raw.get('scheduler') or {}
         bud = raw.get('budget') or {}
         runner = self.runner
+        # Compare raw aliases so an edit to just the legacy key survives later reloads.
+        search = {k: sched[k] for k in ('search_workers', 'scout_workers') if k in sched}
+        if search and search != self._search_settings:
+            previous = self._search_settings or {}
+            target = search.get('search_workers', search.get('scout_workers'))
+            if 'scout_workers' in search and search.get('search_workers') == previous.get('search_workers'):
+                target = search['scout_workers']
+            with suppress(TypeError, ValueError, OverflowError):
+                self.settings['search_workers'] = int(target or 30)
+                self._search_settings = search
+        agent_target = sched.get('agent_workers')
+        if 'agent_workers' not in sched and not self._dsh and isinstance(runner.client, OpenAICompatClient):
+            agent_target = (raw.get('console_defaults') or {}).get('workers')
+        if agent_target is not None:
+            with suppress(TypeError, ValueError, OverflowError):
+                self.settings['agent_workers'] = int(agent_target)
         try:
             limits = Budget.read_limits({**runner.budget, **bud}, {**self.settings, **sched})
         except ValueError:
             limits = None
         for key in (
-            'scout_workers', 'continuous_search', 'search_hours', 'search_results',
+            'continuous_search', 'search_hours', 'search_results',
             'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
             'daily_rmb', 'daily_tokens', 'domestic_ratio', 'cn_sources_enabled',
             'academic_weight', 'cn_academic_enabled', 'sina_reports_enabled',
@@ -308,9 +320,10 @@ class Scheduler:
             err_copy = dict(self.errors)
             next_search = self.state.get('next_search')
             gate_copy = dict(self.overseas_gate)
+            extra.update(scout_workers=self._effective_scouts, reader_workers=self.runner.max_workers,
+                         search_workers=self._effective_scouts, agent_workers=self.runner.max_workers)
             if self._dual_engine:
-                extra.update(dual_engine=True, scout_active=self.scout_active,
-                             scout_workers=self._effective_scouts, reader_workers=self.runner.max_workers)
+                extra.update(dual_engine=True, scout_active=self.scout_active)
                 if phase == 'idle' and (self.scout_active or extra.get('reader_active')):
                     phase = 'running'
         snapshot = dict(candidates=candidates, verified=verified, updated=now.isoformat(timespec='seconds'), phase=phase, model=self.runner.client.model,
@@ -455,7 +468,7 @@ class Scheduler:
         def _run_cn_funds():
             ok = self._scout_step('cn_sources', lambda: ingest_cn_industry_sources(
                 self.store, downloads / 'cn', cfg, on_progress=self.progress),
-                agent_id='scout-cn-fund' if 'scout-cn-fund' in ids else em_agent)
+                agent_id='scout-cn_funds' if 'scout-cn_funds' in ids else em_agent)
             with self._lock:
                 s['next_cn'] = time.time() + (max(600, period) if ok else self.retry_after)
 
@@ -541,7 +554,7 @@ class Scheduler:
                 self.store, downloads / 'cn_academic', max_refs=5,
                 require_pdf=bool(cfg.get('cn_academic_require_pdf', True)),
                 on_progress=self.progress),
-                "高价值种子 1 层引用扩展", agent_id=academic[-1])
+                "高价值种子 1 层引用扩展", agent_id='scout-snowball' if 'scout-snowball' in ids else academic[-1])
             with self._lock:
                 s['next_snowball'] = time.time() + max(3600, period * 4)
 
@@ -617,14 +630,13 @@ class Scheduler:
         if 'scout-cn-arxiv' in ids and cfg.get('cn_arxiv_enabled', True):
             tasks['cn_arxiv'] = _run_cn_arxiv
         if cfg.get('cn_academic_enabled', False):
-            academic = [sid for sid in ids if sid.startswith('scout-cn-acad-')][:12] or [em_agent]
+            academic = [sid for sid in ids if sid.startswith('scout-cn_academic')] or [em_agent]
             if due('next_cn_acad'):
                 for idx, agent in enumerate(academic):
-                    journal = idx > 0 and idx == len(academic) - 1
                     name = 'cn_academic' if idx == 0 else f'cn_academic_{idx + 1}'
-                    if journal:
-                        name = 'cn_journal'
-                    tasks[name] = partial(_run_academic, name, agent, journal)
+                    tasks[name] = partial(_run_academic, name, agent, False)
+                if 'scout-cn_journal' in ids:
+                    tasks['cn_journal'] = partial(_run_academic, 'cn_journal', 'scout-cn_journal', True)
             if now >= s.get('next_snowball', 0):
                 tasks['cn_snowball'] = _run_snowball
         if count and now >= s.get('rate_limited_until', 0):
@@ -732,7 +744,10 @@ class Scheduler:
                             continue
                         if self._pending() >= self.settings['max_backlog']:
                             break
-                        active[pool.submit(run, tasks[name])] = name
+                        with self._lock:
+                            if workers != self._effective_scouts:
+                                break
+                            active[pool.submit(run, tasks[name])] = name
                 if active:
                     concurrent.futures.wait(active, timeout=0.5, return_when=concurrent.futures.FIRST_COMPLETED)
                 else:
@@ -823,7 +838,7 @@ class Scheduler:
         self.store.start_run(run_id, 'daemon', provider, runner.client.model, workers)
         ratio = float(self.settings.get('domestic_ratio', 0.9)) * 100
         with suppress(OSError):
-            print(f"[{datetime.now():%H:%M:%S}] [双引擎启动] 找文章={self._effective_scouts} · 读论文={workers} · "
+            print(f"[{datetime.now():%H:%M:%S}] [双引擎启动] 搜索Worker={self._effective_scouts} · 阅读Agent={workers} · "
                   f"模型={runner.client.model} · 国内配比={ratio:g}%", flush=True)
         self.state['pending_export'] = True
         write(self.cursor, self.state)
@@ -852,8 +867,8 @@ class Scheduler:
                     queue = snapshot['queue']
                     ready = queue.get('READY', 0) + queue.get('PENDING', 0)
                     with suppress(OSError):
-                        print(f"[{datetime.now():%H:%M:%S}] [运行中] 找文章 {snapshot['scout_active']}/{self._effective_scouts} · "
-                              f"读论文 {len(in_flight)}/{workers} | 本场完成 {stats['articles_done']} 失败 {stats['articles_failed']} "
+                        print(f"[{datetime.now():%H:%M:%S}] [运行中] 搜索Worker {snapshot['scout_active']}/{self._effective_scouts} · "
+                              f"阅读Agent {len(in_flight)}/{workers} | 本场完成 {stats['articles_done']} 失败 {stats['articles_failed']} "
                               f"跳过 {stats['articles_skipped']} 入库 +{stats['factors_accepted']} | "
                               f"队列 READY={ready} PROC={queue.get('PROCESSING', 0)}", flush=True)
                     completed = 0
@@ -941,8 +956,7 @@ class Scheduler:
             phase = 'completed'
         if deadline is not None and time.monotonic() >= deadline:
             generate_all_reports(self.store, runner.output_dir)
-        publish(phase, budget_reason=reason, pause_reason=reason, dual_engine=True, scout_active=0,
-                scout_workers=self._effective_scouts, reader_workers=workers)
+        publish(phase, budget_reason=reason, pause_reason=reason, dual_engine=True, scout_active=0)
         with suppress(OSError):
             print(f"[{datetime.now():%H:%M:%S}] [结束:{phase}] 本场完成 {stats['articles_done']} 篇，"
                   f"入库 {stats['factors_accepted']} 因子，耗时 {stats['wall_seconds']:.1f}s", flush=True)
@@ -990,14 +1004,16 @@ class Scheduler:
 
 def serve(args, config):
     from .runner import FactorMiningRunner, load_config
-    cfg = {**load_config(PACKAGE_ROOT / 'config.example.json')['scheduler'],
-           **config.get('scheduler', {})}
+    scheduler = config.get('scheduler', {})
+    cfg = {**load_config(PACKAGE_ROOT / 'config.example.json')['scheduler'], **scheduler}
+    if 'scout_workers' in scheduler and 'search_workers' not in scheduler:
+        cfg['search_workers'] = scheduler['scout_workers']
     workers = args.workers if args.workers is not None else cfg['workers']
     if args.dsh:
         workers = min(workers, 2) if args.workers else 1
         config['provider']['name'] = 'dsh-headless'
     limit = args.limit if args.limit is not None else cfg['batch_size']
-    if not (1 <= workers <= 50 and limit > 0 and args.interval >= 1 and
+    if not (1 <= workers <= 60 and limit > 0 and args.interval >= 1 and
             1 <= cfg['search_results'] <= 1000 and cfg['search_hours'] > 0 and
             cfg['history_pages'] >= 0 and cfg['retries'] >= 0 and args.max_cycles >= 0
             and 0 <= cfg['report_hour'] <= 23):

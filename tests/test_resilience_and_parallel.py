@@ -92,7 +92,7 @@ class TestResilienceAndParallel(unittest.TestCase):
                 cfg = load_config(PACKAGE_ROOT / "config.example.json")
                 runner = FactorMiningRunner(store=store, config=cfg, client=client,
                                             cache_dir=root / "cache", output_dir=root / "out", max_workers=2)
-                low_path = root / "low_abstract.txt"
+                low_path = root / "low_note.txt"
                 low_path.write_text(
                     "Title: Low Signal Demo\n\nAbstract:\n"
                     "A short note about general themes with no quantitative details.", encoding="utf-8")
@@ -103,6 +103,16 @@ class TestResilienceAndParallel(unittest.TestCase):
                 self.assertEqual(res["status"], "skipped")
                 self.assertEqual(len(client.calls), 0)
                 self.assertEqual(store.article_status_counts(), {"SKIPPED_LOW_SIGNAL": 1})
+
+                abs_path = root / "only_abstract.txt"
+                abs_path.write_text("Abstract only without full PDF.", encoding="utf-8")
+                store.upsert_article("art_abs", "work_abs", "cn_openalex", "Abstract Only Paper",
+                                     local_path=str(abs_path), status="READY")
+                art_abs = store.fetch_pending_articles(limit=10)[0]
+                res_abs = runner._process_one(art_abs, "agent-01", "run_low")
+                self.assertEqual(res_abs["status"], "skipped")
+                self.assertEqual(len(client.calls), 0)
+                self.assertEqual(store.article_status_counts(), {"SKIPPED_LOW_SIGNAL": 1, "UNVERIFIED": 1})
 
                 doc_path = root / "paper.txt"
                 doc_path.write_text(
@@ -116,7 +126,7 @@ class TestResilienceAndParallel(unittest.TestCase):
                 self.assertEqual(len(client.calls), 2)
                 self.assertIn("最多 3 个闭式因子", client.calls[1][0])
                 self.assertEqual(client.calls[1][1], 16384)
-                self.assertEqual(store.article_status_counts(), {"SKIPPED_LOW_SIGNAL": 1, "DONE": 1})
+                self.assertEqual(store.article_status_counts(), {"SKIPPED_LOW_SIGNAL": 1, "UNVERIFIED": 1, "DONE": 1})
 
     def test_db_claim_concurrent_no_duplicate_and_reset_stale(self):
         with tempfile.TemporaryDirectory() as td:

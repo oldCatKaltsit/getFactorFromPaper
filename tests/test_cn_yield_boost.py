@@ -134,8 +134,8 @@ class TestCnYieldBoost(unittest.TestCase):
             '<entry><id>http://arxiv.org/abs/2501.00001v1</id><title>China A-share Factor Alpha</title>'
             '<summary>Momentum factor returns on Chinese stocks.</summary>'
             '<published>2025-01-02T00:00:00Z</published><author><name>Li</name></author></entry>'
-            '<entry><id>http://arxiv.org/abs/2501.00002v1</id><title>Broken PDF Paper</title>'
-            '<summary>Factor study.</summary><published>2025-01-03T00:00:00Z</published>'
+            '<entry><id>http://arxiv.org/abs/2501.00002v1</id><title>Broken PDF Momentum Factor Paper</title>'
+            '<summary>Momentum factor returns on stock markets.</summary><published>2025-01-03T00:00:00Z</published>'
             '<author><name>Wang</name></author></entry></feed>'
         ).encode("utf-8")
 

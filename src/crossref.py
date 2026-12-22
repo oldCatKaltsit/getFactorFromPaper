@@ -9,6 +9,7 @@ import urllib.error
 from urllib.parse import urlencode
 from bs4 import BeautifulSoup
 
+from .article_filter import classify_article_metadata
 from .source_policy import article_fields
 from .db import sha256_bytes, sha256_text
 from .ingest import _http_get
@@ -112,6 +113,10 @@ def _save_items(store, folder, items, filter_topic=True):
             continue
         if filter_topic and (_NON_FINANCE_RE.search(combined) or not _FINANCE_CORE_RE.search(combined)):
             continue
+        if filter_topic and not classify_article_metadata(
+            title, summary=abstract, source_kind="crossref_abstract"
+        ).keep:
+            continue
         usable += 1
         article_id = "crossref_" + sha256_text(doi)[:24]
         if store.has_article(article_id):
@@ -125,7 +130,7 @@ def _save_items(store, folder, items, filter_topic=True):
             **article_fields("crossref_abstract", title),
             published="-".join(str(v).zfill(2) for v in parts),
             url="https://doi.org/" + doi, local_path=str(path), sha256=sha256_bytes(body),
-            status="READY")
+            status="UNVERIFIED")
     return {"received": len(items), "added": added, "usable": usable}
 
 

@@ -749,7 +749,11 @@ class TestSchedulerDomesticRatio(unittest.TestCase):
                 ids = build_scout_ids(n)
                 self.assertEqual(len(ids), n)
                 self.assertEqual(len(set(ids)), n)
-                self.assertIn("scout-arxiv", ids)
+                if n >= 6:
+                    self.assertIn("scout-arxiv", ids)
+                balanced = build_scout_ids(n, domestic_ratio=0.5)
+                self.assertEqual(len(balanced), n)
+                self.assertIn("scout-arxiv", balanced)
 
 
 if __name__ == "__main__":

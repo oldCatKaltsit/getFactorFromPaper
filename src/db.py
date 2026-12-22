@@ -3,17 +3,42 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
 from .source_policy import (
     SOURCE_TYPE_WEIGHTS, article_fields, compute_factor_grade, compute_region_quota, is_cn_china_arxiv,
 )
+
+try:
+    from .article_filter import normalize_title_for_dedup
+except ImportError:
+    def normalize_title_for_dedup(title: str) -> str:
+        title = unicodedata.normalize("NFKC", title).casefold()
+        return "".join(ch for ch in title if ch.isalnum())
+
+
+try:
+    from .article_filter import is_abstract_only_record
+except ImportError:
+    def is_abstract_only_record(*, local_path: str, source_kind: str) -> bool:
+        path = Path(local_path)
+        return not path.is_file() or path.name.lower().endswith("_abstract.txt")
+
+
+@lru_cache(maxsize=16384)
+def _title_key(title: str) -> tuple[str, list[str]]:
+    normalized = normalize_title_for_dedup(title)
+    return normalized, re.findall(r"\d+", unicodedata.normalize("NFKC", title))
 
 
 def utc_now() -> str:
@@ -320,6 +345,37 @@ class StateStore:
                 "SELECT 1 FROM articles WHERE article_id = ?", (article_id,)
             ).fetchone() is not None
 
+    def needs_fulltext_upgrade(self, article_id: str) -> bool:
+        """Return True if article is absent or currently UNVERIFIED (eligible for full-text upgrade)."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM articles WHERE article_id = ?", (article_id,)
+            ).fetchone()
+            return row is None or row["status"] == "UNVERIFIED"
+
+    def find_near_duplicate_article(
+        self, title: str, *, threshold: float = 0.95, exclude_same_source_prefix: str = ""
+    ) -> str | None:
+        normalized, digits = _title_key(title)
+        if len(normalized) < 12:
+            return None
+        matcher = SequenceMatcher(None, "", normalized, autojunk=False)
+        with self.transaction() as conn:
+            rows = conn.execute("SELECT article_id, title FROM articles ORDER BY rowid DESC")
+            for row in rows:
+                aid = row["article_id"]
+                if exclude_same_source_prefix and aid.startswith(exclude_same_source_prefix):
+                    continue
+                candidate, numbers = _title_key(row["title"])
+                if len(candidate) < 12 or numbers != digits:
+                    continue
+                matcher.set_seq1(candidate)
+                if matcher.real_quick_ratio() < threshold or matcher.quick_ratio() < threshold:
+                    continue
+                if matcher.ratio() >= threshold:
+                    return aid
+        return None
+
     def upsert_article(
         self,
         article_id: str,
@@ -338,6 +394,7 @@ class StateStore:
         region: str = "",
         source_type: str = "",
         priority_weight: float | None = None,
+        dedup_by_title: bool = True,
     ) -> bool:
         """Insert article if new (or sha256 unseen). Returns True if newly added."""
         now = utc_now()
@@ -350,6 +407,8 @@ class StateStore:
                     priority_weight = fields["priority_weight"]
             if source_type in ("academic_paper", "conference"):
                 priority_weight = max(0.1, round(priority_weight * self.academic_weight, 4))
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             if sha256:
                 dup = conn.execute(
                     "SELECT article_id FROM articles WHERE sha256 = ? AND status = 'DONE'",
@@ -357,11 +416,28 @@ class StateStore:
                 ).fetchone()
                 if dup and dup["article_id"] != article_id:
                     return False
-            exists = conn.execute(
-                "SELECT local_path, sha256, page_count FROM articles WHERE article_id = ?",
-                (article_id,),
-            ).fetchone()
+            lookup = "SELECT local_path, sha256, page_count, status FROM articles WHERE article_id = ?"
+            exists = conn.execute(lookup, (article_id,)).fetchone()
+            duplicate_id = None
+            if not exists and dedup_by_title and len(title.strip()) >= 10:
+                same_src_prefix = ""
+                if article_id.startswith("arxiv_") or article_id.startswith("eastmoney_AP"):
+                    same_src_prefix = article_id.split("_", 1)[0] + "_"
+                duplicate_id = self.find_near_duplicate_article(
+                    title, exclude_same_source_prefix=same_src_prefix
+                )
+                if duplicate_id:
+                    exists = conn.execute(lookup, (duplicate_id,)).fetchone()
             if exists:
+                if exists["status"] == "UNVERIFIED" and status == "READY" and local_path:
+                    if not is_abstract_only_record(local_path=local_path, source_kind=source_kind):
+                        self.update_article_status(
+                            duplicate_id or article_id, "READY", local_path=local_path,
+                            sha256=sha256, page_count=page_count,
+                        )
+                        return False
+                if duplicate_id:
+                    return False
                 if ((local_path and local_path != exists["local_path"])
                         or (sha256 and sha256 != exists["sha256"])
                         or (page_count > 0 and page_count != exists["page_count"])):
@@ -387,6 +463,11 @@ class StateStore:
                 ),
             )
             return True
+
+    def mark_article_unverified(
+        self, article_id: str, reason: str = "无本地全文，标记为 UNVERIFIED"
+    ) -> None:
+        self.update_article_status(article_id, "UNVERIFIED", error_msg=reason)
 
     def update_article_status(
         self,

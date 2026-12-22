@@ -21,6 +21,14 @@ from .dedup import DedupDecision, FactorDeduplicator
 from .dsl_checker import DSLChecker, DSLValidationResult
 from .parser import ParsedDocument, compact, is_automatic_pair, normalize
 
+E_NON_FACTOR_REPORT = "E_NON_FACTOR_REPORT"
+E_METHODOLOGY_FRAMEWORK = "E_METHODOLOGY_FRAMEWORK"
+E_NO_FULLTEXT_UNVERIFIED = "E_NO_FULLTEXT_UNVERIFIED"
+E_NO_FORMULA = "E_NO_FORMULA"
+E_OCR_OR_TABLE_FAIL = "E_OCR_OR_TABLE_FAIL"
+E_MISSING_PAGE_EVIDENCE = "E_MISSING_PAGE_EVIDENCE"
+E_AMBIGUOUS_SPEC = "E_AMBIGUOUS_SPEC"
+
 SCHEMA_ENUMS: dict[str, Any] = json.loads(
     (REGISTRY_DIR / "schema_enums.json").read_text(encoding="utf-8")
 )
@@ -38,6 +46,10 @@ class EvidenceCheckResult:
     formula_verified: bool = False
     strict_verified: bool = False
     sha256_matched: bool = True
+    evidence_ref: str = ""
+    has_table_or_fig_ref: bool = False
+    error_code: str = ""
+    evidence_tier: str = ""
 
 
 def _slugify(text: str, max_len: int = 36) -> str:
@@ -58,7 +70,7 @@ def build_factor_id(article: dict[str, Any], name_en: str, name_cn: str) -> str:
 # Hook 1: Evidence Grounding & Metric Verification (reuses benchmark/flow.py)
 # ---------------------------------------------------------------------------
 def requires_ocr_review(candidate, doc):
-    if "ocr" in str(candidate.get("evidence_source", "")).lower():
+    if candidate.get("source_from_ocr") is True or "ocr" in str(candidate.get("evidence_source", "")).lower():
         return True
     if not doc.ocr_pages:
         return False
@@ -66,14 +78,32 @@ def requires_ocr_review(candidate, doc):
     if quote and any(quote in compact(txt) for txt in doc.ocr_pages.values()):
         return True
     result = compact(str(candidate.get("result_quote") or ""))
-    # Never promote an OCR-only quote via fuzzy prefix matching.
-    return (not quote or not any(quote in compact(pg) for pg in doc.pages)
-            or (bool(result) and not any(result in compact(pg) for pg in doc.pages)))
+    # Never promote an OCR-only quote via fuzzy prefix matching; accept native/slow/table text.
+    in_text = lambda needle: any(_page_contains(doc, i, needle) for i in range(1, doc.page_count + 1))
+    return (not quote or not in_text(quote) or (bool(result) and not in_text(result)))
 
 
 _PLACEHOLDER_RE = re.compile(r"(?:未知|待核(?:验|实)?|待补充|N/?A|TBD|unknown|none|null|-)[。.]*", re.I)
 _VALUE_RE = re.compile(r"(?:[+-]\s*)?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*%)?")
-_RETURN_LABEL_RE = re.compile(r"多空|分层|年化超额|long[-\s–—]*short|Sharpe|夏普", re.I)
+_RETURN_LABEL_RE = re.compile(
+    r"多空(?:年化|收益)?|分层(?:收益)?|年化超额|MFE(?:历史年化|组合)?|历史年化|近一?年年化|年化收益|超额收益|"
+    r"long[-\s–—]*short|Sharpe|夏普", re.I
+)
+_IC_METRIC_KEYS = {"IC", "RANKIC", "ICIR", "RANKICIR", "IR"}
+_EVIDENCE_LABEL_RE = re.compile(
+    r"表\s*\d+|图\s*\d+|Table\s+\d+|Figure\s+\d+|Fig\.\s*\d+|公式\s*[(（]?\s*\d+", re.I
+)
+_CALENDAR_UNIT_RE = re.compile(r"自然月|自然日|日历月|季度|财报期|calendar\s+month", re.I)
+_WINDOW_WARNING = "原文参数单位含自然时间口径，DSL 已按交易日近似，复现前需核对窗口对齐"
+
+
+def _page_contains(doc: ParsedDocument, page: int, needle: str) -> bool:
+    """Check native text and the same slow-track excerpts available to the model."""
+    if needle in compact(doc.pages[page - 1]):
+        return True
+    slow = getattr(doc, "slow_pages", {}).get(page, "")
+    tables = getattr(doc, "tables", {}).get(page, [])
+    return needle in compact(slow) or any(needle in compact(table) for table in tables)
 
 
 def _return_pair(quote: str, metric: str, value: str) -> bool:
@@ -112,13 +142,26 @@ def hook_verify_evidence(
     notes_parts: list[str] = []
     if not sha256_matched:
         notes_parts.append("原件SHA256不一致(需重抽)")
+    def_quote = (candidate.get("definition_quote") or "").strip()
+    def_page = candidate.get("definition_page")
+    valid_page = type(def_page) is int and 1 <= def_page <= doc.page_count
+    res_quote = (candidate.get("result_quote") or "").strip()
+    evidence_ref = str(candidate.get("evidence_ref") or "").strip()
+    has_label = bool(_EVIDENCE_LABEL_RE.search(evidence_ref or f"{def_quote}\n{res_quote}"))
+    if not evidence_ref and valid_page:
+        evidence_ref = f"P{def_page}"
+    elif evidence_ref:
+        ref_page = re.match(r"P\s*(\d+)", evidence_ref, re.I)
+        if not ref_page or not 1 <= int(ref_page[1]) <= doc.page_count:
+            notes_parts.append("证据定位页码无效")
+        elif valid_page and int(ref_page[1]) != def_page:
+            notes_parts.append("证据定位与定义页码不一致")
     if requires_ocr_review(candidate, doc):
         notes_parts.append("E_OCR_REVIEW")
         return EvidenceCheckResult(verified=False, quote_matched=False, metric_matched=None,
-                                   notes="; ".join(notes_parts), sha256_matched=sha256_matched)
-    def_quote = (candidate.get("definition_quote") or "").strip()
-    def_page = candidate.get("definition_page")
-    res_quote = (candidate.get("result_quote") or "").strip()
+                                   notes="; ".join(notes_parts), sha256_matched=sha256_matched,
+                                   evidence_ref=evidence_ref, has_table_or_fig_ref=has_label,
+                                   error_code="E_OCR_REVIEW")
     metric = (candidate.get("reported_metric") or "").strip()
     raw_value = candidate.get("reported_value")
     metric_value = str(raw_value).strip() if raw_value is not None else ""
@@ -130,20 +173,19 @@ def hook_verify_evidence(
     elif def_quote:
         needle = compact(def_quote)
         # Check exact cited page first, then scan all pages for robustness
-        if isinstance(def_page, int) and 1 <= def_page <= doc.page_count:
-            if needle in compact(doc.pages[def_page - 1]):
-                quote_matched = True
-                notes_parts.append(f"原文定义已核验(P{def_page})")
+        if valid_page and _page_contains(doc, def_page, needle):
+            quote_matched = True
+            notes_parts.append(f"原文定义已核验(P{def_page})")
         if not quote_matched and len(needle) >= 12:
-            for idx, pg in enumerate(doc.pages, 1):
-                if needle in compact(pg):
+            for idx in range(1, doc.page_count + 1):
+                if _page_contains(doc, idx, needle):
                     quote_matched = True
                     notes_parts.append(f"原文定义跨页匹配(P{idx})")
                     break
         if not quote_matched:
             # Fuzzy fallback: check longest 24-char anchor substring so minor PDF linebreaks don't false-reject
             anchor = needle[: min(len(needle), 28)]
-            if len(anchor) >= 16 and any(anchor in compact(pg) for pg in doc.pages):
+            if len(anchor) >= 16 and any(_page_contains(doc, i, anchor) for i in range(1, doc.page_count + 1)):
                 quote_matched = True
                 notes_parts.append("原文定义锚点匹配")
             else:
@@ -159,11 +201,13 @@ def hook_verify_evidence(
                 break
 
     metric_matched: bool | None = None
+    metric_is_ic_family = False
     if any(_PLACEHOLDER_RE.fullmatch(compact(s)) for s in (metric, metric_value, res_quote)):
         metric_matched = False
         notes_parts.append("指标、数值或结果引文为占位词")
     elif metric and metric_value:
         key = re.sub(r"[_-]", "", compact(metric)).upper()
+        metric_is_ic_family = key in _IC_METRIC_KEYS
         value = compact(metric_value)
         if not res_quote:
             metric_matched = False
@@ -176,6 +220,15 @@ def hook_verify_evidence(
         ):
             metric_matched = False
             notes_parts.append("IC数值格式错误或超出合理范围(±1或±100%)")
+        elif metric_is_ic_family and _RETURN_LABEL_RE.search(res_quote) and (
+            not re.search(r"(?:rank\s*)?ic(?:ir)?|信息系数", res_quote, re.I)
+            or any(
+                _return_pair(res_quote, lbl, value)
+                for lbl in set(_RETURN_LABEL_RE.findall(normalize(res_quote)))
+            )
+        ):
+            metric_matched = False
+            notes_parts.append("年化/多空/MFE收益不得填入IC/ICIR字段")
         else:
             metric_matched = is_automatic_pair(res_quote, metric, metric_value, factor_name=None)
             if not metric_matched and factor_name:
@@ -185,6 +238,16 @@ def hook_verify_evidence(
             if metric_matched
             else f"指标未通过自动门禁({metric}={metric_value})"
         )
+
+    raw_tier = str(candidate.get("evidence_tier") or "").strip().upper()
+    if raw_tier == "C":
+        evidence_tier = "C"
+    elif quote_matched and metric_matched is True and metric_is_ic_family:
+        evidence_tier = "A"
+    elif quote_matched:
+        evidence_tier = "B"
+    else:
+        evidence_tier = "C"
 
     strict_verified = quote_matched and metric_matched is True and sha256_matched
     verified = quote_matched and metric_matched is not False and sha256_matched
@@ -196,6 +259,10 @@ def hook_verify_evidence(
         formula_verified=quote_matched,
         strict_verified=strict_verified,
         sha256_matched=sha256_matched,
+        evidence_ref=evidence_ref,
+        has_table_or_fig_ref=has_label,
+        error_code=E_MISSING_PAGE_EVIDENCE if strict and not valid_page and not quote_matched else "",
+        evidence_tier=evidence_tier,
     )
 
 
@@ -259,13 +326,43 @@ def normalize_to_company_meta(
         return None, None, "缺少 definition 或 calc_logic"
 
     factor_id = build_factor_id(article, name_en, name_cn)
+    evidence_ref = ev.evidence_ref or str(candidate.get("evidence_ref") or "").strip()
+    raw_window_spec = str(candidate.get("raw_window_spec") or "").strip()
+    ambiguity_notes = str(candidate.get("ambiguity_notes") or "").strip()
+    if not ambiguity_notes and _CALENDAR_UNIT_RE.search(raw_window_spec) and any(
+        window in {20, 21, 60, 63, 252} for windows in dsl.window_params.values() for window in windows
+    ):
+        ambiguity_notes = _WINDOW_WARNING
+    raw_dir = str(candidate.get("direction") or "").strip().lower()
+    if raw_dir in ("positive", "pos", "+", "正向", "正", "1"):
+        direction = "positive"
+    elif raw_dir in ("negative", "neg", "反向", "负", "-1"):
+        direction = "negative"
+    else:
+        direction = ""
+    raw_tier = (ev.evidence_tier or str(candidate.get("evidence_tier") or "")).strip().upper()
+    evidence_tier = raw_tier if raw_tier in ("A", "B", "C") else ("B" if ev.quote_matched else "C")
+    raw_cls = str(candidate.get("source_class") or "").strip().upper()
+    if raw_cls in ("D", "F"):
+        return None, None, f"来源类型为 {raw_cls}（方法论/框架或二手转述），按规范拒收"
+    source_class = raw_cls if raw_cls in ("A", "B", "C", "E") else ""
+    provenance = {
+        "evidence_ref": evidence_ref,
+        "raw_window_spec": raw_window_spec,
+        "ambiguity_notes": ambiguity_notes,
+        "direction": direction,
+        "evidence_tier": evidence_tier,
+        "source_class": source_class,
+    }
     page_ref = f"P{candidate.get('definition_page')}" if candidate.get("definition_page") else "P?"
     quote_preview = (candidate.get("definition_quote") or "")[:160].replace("\n", " ")
     evidence_parts = [
         f"literature: {article.get('title', '')}",
         f"work_id={article.get('work_id', '')}",
         f"url={article.get('url', '')}",
-        f"ref={page_ref}",
+        f"ref={evidence_ref or page_ref}",
+        f"tier={evidence_tier}",
+        f"dir={direction}" if direction else "",
         f"check={ev.notes}",
     ]
     if quote_preview:
@@ -291,9 +388,12 @@ def normalize_to_company_meta(
         "trust_tier": SCHEMA_ENUMS["default_literature_trust_tier"],  # Always "C"
         "trust_evidence": " | ".join(p for p in evidence_parts if p),
     }
+    if ambiguity_notes and ambiguity_notes not in meta["cautions"]:
+        meta["cautions"] += " " + ambiguity_notes
 
     # Cross-platform IR matching 因子自动化与跨平台适配架构方案.pdf Section 3
     ir: dict[str, Any] = {
+        **provenance,
         "factor_id": factor_id,
         "formula": definition,
         "calc_expr": dsl.canonical_expr,
@@ -313,6 +413,7 @@ def normalize_to_company_meta(
         "params": dsl.window_params,
         "missing": "strict",
         "source_article": {
+            **provenance,
             "article_id": article.get("article_id"),
             "work_id": article.get("work_id"),
             "title": article.get("title"),

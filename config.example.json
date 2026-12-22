@@ -65,7 +65,16 @@
       "trading volume"
     ],
     "max_pages_per_doc": 8,
-    "max_chars_per_doc": 16000
+    "max_chars_per_doc": 16000,
+    "max_factors_per_article": 10
+  },
+  "pdf_parser": {
+    "slow_track_enabled": true,
+    "auto_slow_on_ocr_or_garbled": true,
+    "mineru_python": "",
+    "docling_enabled": true,
+    "slow_track_max_pages": 6,
+    "garbled_threshold": 0.18
   },
   "scheduler": {
     "domestic_ratio": 0.9,
@@ -82,7 +91,10 @@
     "search_hours": 0.5,
     "search_results": 100,
     "history_pages": 10,
-    "workers": 5,
+    "workers": 50,
+    "agent_workers": 50,
+    "scout_workers": 30,
+    "search_workers": 30,
     "batch_size": 50,
     "retries": 3,
     "daily_rmb": 100.0,

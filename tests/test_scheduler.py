@@ -29,6 +29,8 @@ class ScheduledTests(unittest.TestCase):
             cn_sources_enabled=False,
             cn_academic_enabled=False,
             cn_arxiv_enabled=False,
+            scout_workers=15,
+            search_workers=15,
         )
         self.client = MockLLMClient(latency_ms=1)
         self.runner = FactorMiningRunner(store=self.db, config=self.cfg, client=self.client,
@@ -110,11 +112,14 @@ class ScheduledTests(unittest.TestCase):
 
     def test_arxiv_fallback_and_idempotence(self):
         feed = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>https://arxiv.org/abs/2601.12345v1</id><summary>factor</summary></entry></feed>'
-        with patch("src.ingest._http_get",side_effect=[feed, TimeoutError(), feed]) as fetch:
-            for _ in range(2):
-                ingest_arxiv(self.db, self.root, categories=["q-fin.ST"], keywords=["alpha"], delay_sec=0)
-            self.assertEqual(fetch.call_count,3)
-        self.assertEqual(sources(self.db), {"arxiv/abstract":1})
+        with patch("src.ingest._http_get", side_effect=[feed, TimeoutError(), feed, b"%PDF-1.4\n%ok\n", feed]) as fetch:
+            ingest_arxiv(self.db, self.root, categories=["q-fin.ST"], keywords=["alpha"], delay_sec=0)
+            self.assertEqual(sources(self.db), {"arxiv/abstract": 1})
+            # Second run upgrades UNVERIFIED abstract to full-text PDF; third run is idempotent.
+            ingest_arxiv(self.db, self.root, categories=["q-fin.ST"], keywords=["alpha"], delay_sec=0)
+            self.assertEqual(sources(self.db), {"arxiv/pdf": 1})
+            ingest_arxiv(self.db, self.root, categories=["q-fin.ST"], keywords=["alpha"], delay_sec=0)
+            self.assertEqual(fetch.call_count, 5)
 
     def test_singleton(self):
         with exclusive(self.root):

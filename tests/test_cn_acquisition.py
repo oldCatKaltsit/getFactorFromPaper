@@ -400,7 +400,7 @@ class TestEastmoneyApiAndSinaReports(unittest.TestCase):
             {
                 "data": [
                     {
-                        "title": "行业轮动量化策略周报：景气度与估值因子",
+                        "title": "金融工程专题：景气度与估值多因子选股模型",
                         "orgSName": "海通证券",
                         "researcher": "研究员丙",
                         "publishDate": "2026-12-19 00:00:00",
@@ -451,7 +451,7 @@ class TestEastmoneyApiAndSinaReports(unittest.TestCase):
             "<html><body><table>"
             "<tr>"
             '<td><a href="//stock.finance.sina.com.cn/stock/go.php/vReport_Show/kind/strategy/rptid/7890123/index.phtml" '
-            'title="多因子量化策略周报：红利低波与估值轮动">多因子量化策略周报：红利低波与估值轮动</a></td>'
+            'title="多因子选股模型专题：红利低波与动量因子构建">多因子选股模型专题：红利低波与动量因子构建</a></td>'
             "<td>2026-12-20</td><td>中金公司</td>"
             "</tr>"
             "<tr>"
@@ -463,7 +463,8 @@ class TestEastmoneyApiAndSinaReports(unittest.TestCase):
         ).encode("gb18030")
         prose = (
             "本报告围绕A股市场多因子量化选股框架展开研究，重点分析红利低波、估值、景气度与动量因子的月频收益表现。"
-            * 8
+            "因子计算公式为 close / delay(close, 20) - 1，全A样本 Rank IC 为 0.06，十分组多空年化收益为 12%。"
+            * 6
         )
         detail_html = (
             f'<html><body><div class="blk_container"><script>var x=1;</script><p>{prose}</p></div></body></html>'
@@ -496,7 +497,7 @@ class TestEastmoneyApiAndSinaReports(unittest.TestCase):
         self.assertTrue(txt_path.name.endswith(".txt"))
         content = txt_path.read_text(encoding="utf-8")
         self.assertIn("Evidence Level: public_prose", content)
-        self.assertIn("Title: 多因子量化策略周报：红利低波与估值轮动", content)
+        self.assertIn("Title: 多因子选股模型专题：红利低波与动量因子构建", content)
         self.assertIn("Institution: 中金公司", content)
         self.assertIn("多因子量化选股框架", content)
         self.assertNotIn("var x=1", content)
@@ -533,7 +534,7 @@ class TestCnSourcesUpgrades(unittest.TestCase):
                 return BeautifulSoup("<html><body><div>empty</div></body></html>", "html.parser")
             if url == "https://www.howbuy.com/news/":
                 return BeautifulSoup(
-                    '<a href="https://data.howbuy.com/news/1001.html">量化多因子策略月报</a>',
+                    '<a href="https://data.howbuy.com/news/1001.html">多因子选股模型构建研究</a>',
                     "html.parser",
                 )
             if url == "https://www.howbuy.com/news/c/1.htm":
@@ -840,7 +841,8 @@ class TestSixTierPolicyAndOverseasGate(unittest.TestCase):
             cfg["scheduler"],
             domestic_ratio=0.9,
             overseas_burst_cap=2,
-            scout_workers=10,
+            scout_workers=5,
+            search_workers=5,
             report_index=True,
             report_downloads=5,
             eastmoney_api_enabled=True,

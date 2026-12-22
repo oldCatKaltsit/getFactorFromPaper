@@ -20,6 +20,10 @@ from bs4 import BeautifulSoup
 
 from .db import sha256_bytes
 from .formula_ocr import PDF_LOCK, read_images
+from .pdf_pipeline import (
+    DEFAULT_PDF_PARSER_CONFIG, detect_problem_pages, load_layered_cache,
+    run_slow_track_pages, save_layered_cache, write_cache_text,
+)
 
 # Try importing upgraded factor-flow-benchmark/flow.py directly so our evidence
 # verification stays 100% in sync with the team's 20/20 benchmarked gate.
@@ -74,6 +78,11 @@ EMPIRICAL_RE = re.compile(
     r"t-stat|t-value|Fama-MacBeth|alpha|超额收益|Table\s+\d|表\s*\d",
     re.I,
 )
+CONCLUSION_CORE_RE = re.compile(
+    r"结论|核心结论|总结|最终推荐因子|推荐因子|因子筛选总结|精选因子|核心因子|因子库|因子表现|"
+    r"实测\s*IC|表\s*\d+.*因子|图\s*\d+.*因子|conclusion|summary of factors|recommended factors|selected factors",
+    re.I,
+)
 NOISE_SECTION_RE = re.compile(r"^\s*(References|Bibliography|参考文献|Appendix\s+Tables|Acknowledgements)\b", re.I | re.M)
 CN_NOISE_PAGE_RE = re.compile(
     r"免责声明|分析师声明|法律声明|投资评级说明|重要提示|证券研究报告.*目录|"
@@ -102,6 +111,10 @@ class ParsedDocument:
     format: str
     ocr_needed: bool
     ocr_pages: dict[int, str] = field(default_factory=dict)
+    parse_engine: str = "pymupdf"
+    garbled_pages: list[int] = field(default_factory=list)
+    slow_pages: dict[int, str] = field(default_factory=dict)
+    tables: dict[int, list[str]] = field(default_factory=dict)
 
     @property
     def page_count(self) -> int:
@@ -165,25 +178,26 @@ def _extract_html_pages(raw: bytes, chunk_chars: int = 3500) -> list[str]:
     return pages
 
 
-def parse_document(path: Path | str, cache_dir: Path | None = None) -> ParsedDocument:
+def parse_document(
+    path: Path | str, cache_dir: Path | None = None, *,
+    pdf_cfg: dict[str, Any] | None = None, trigger_slow_track: bool = False,
+    slow_page_hints: list[int] | None = None,
+) -> ParsedDocument:
     """Parse PDF, HTML, or TXT into page-indexed normalized text with SHA-256 caching."""
     p = Path(path)
     raw = p.read_bytes()
     sha = sha256_bytes(raw)
     suffix = p.suffix.lower()
 
-    def assemble(pages):
-        images = read_images(raw, pages, sha, cache_dir) if suffix == ".pdf" else {}
-        needed = not images and not any(len(pg.strip()) >= 40 for pg in pages)
-        return ParsedDocument(p, sha, pages, suffix.lstrip("."), needed, images)
-
+    is_pdf = suffix == ".pdf"
+    cache = load_layered_cache(cache_dir, sha) if cache_dir and is_pdf else {}
     cache_file = (cache_dir / f"{sha}.txt") if cache_dir else None
-    if cache_file and cache_file.is_file():
+    if cache.get("pages"):
+        pages = cache["pages"]
+    elif cache_file and cache_file.is_file():
         cached_text = cache_file.read_text(encoding="utf-8")
         pages = cached_text.split("\f")
-        return assemble(pages)
-
-    if suffix == ".pdf":
+    elif is_pdf:
         with PDF_LOCK:
             pages = _extract_pdf_pages(raw)
     elif suffix in (".html", ".htm"):
@@ -197,12 +211,48 @@ def parse_document(path: Path | str, cache_dir: Path | None = None) -> ParsedDoc
     else:
         raise ValueError(f"Unsupported document format: {suffix}")
 
-    pages = [normalize(pg) for pg in pages]
-    if cache_file:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text("\f".join(pages), encoding="utf-8")
+    if not cache.get("pages"):
+        pages = [normalize(pg) for pg in pages]
+        if cache_file and not cache_file.is_file():
+            write_cache_text(cache_file, "\f".join(pages))
 
-    return assemble(pages)
+    images = read_images(raw, pages, sha, cache_dir) if is_pdf else {}
+    needed = not images and not any(len(pg.strip()) >= 40 for pg in pages)
+    doc = ParsedDocument(p, sha, pages, suffix.lstrip("."), needed, images)
+    if not is_pdf:
+        return doc
+
+    cfg = {**DEFAULT_PDF_PARSER_CONFIG, **(pdf_cfg or {})}
+    limit = max(0, int(cfg["slow_track_max_pages"]))
+    doc.garbled_pages = detect_problem_pages(
+        pages, garbled_threshold=cfg["garbled_threshold"], max_pages=limit,
+    )
+    meta = cache.get("meta", {})
+    if cache_dir and (not cache.get("pages") or meta.get("garbled_pages") != doc.garbled_pages):
+        save_layered_cache(
+            cache_dir, sha, pages if not cache.get("pages") else None,
+            meta={"garbled_pages": doc.garbled_pages},
+        )
+    doc.slow_pages = cache.get("slow_pages", {})
+    doc.tables = cache.get("tables", {})
+    doc.parse_engine = meta.get("slow_engine") or meta.get("engine") or "pymupdf"
+    automatic = cfg.get("auto_slow_on_ocr_or_garbled") and (needed or doc.garbled_pages)
+    if cfg["slow_track_enabled"] and limit and (trigger_slow_track or automatic):
+        hints = slow_page_hints or doc.garbled_pages or [1, 2]
+        numbers = sorted({n for n in hints if 1 <= n <= doc.page_count})[:limit]
+        result = run_slow_track_pages(p, raw, sha, numbers, cache_dir=cache_dir, cfg=cfg)
+        doc.slow_pages.update(result["pages"])
+        doc.tables.update(result["tables"])
+        doc.parse_engine = result["engine_used"] or doc.parse_engine
+    if doc.ocr_needed:
+        for n, fast in enumerate(pages, 1):
+            recovered = doc.slow_pages.get(n, "").strip()
+            if any(table.strip() for table in doc.tables.get(n, [])) or (
+                recovered and (doc.parse_engine != "pymupdf" or compact(recovered) != compact(fast))
+            ):
+                doc.ocr_needed = False
+                break
+    return doc
 
 
 def is_low_signal_document(
@@ -236,9 +286,10 @@ def is_low_signal_document(
 def score_page_signal(page_text: str, page_num: int, total_pages: int) -> float:
     """Heuristic zero-token relevance score for selecting factor-dense pages."""
     text = page_text.strip()
+    conclusion_bonus = 4.5 if CONCLUSION_CORE_RE.search(text) else 0.0
     if len(text) < 60:
-        return -1.0
-    score = 0.0
+        return -1.0 + conclusion_bonus
+    score = conclusion_bonus
     # Penalize pure reference pages near the end
     if page_num > max(2, int(total_pages * 0.7)) and NOISE_SECTION_RE.search(text[:300]):
         score -= 5.0
@@ -273,24 +324,36 @@ def select_high_signal_pages(
     if doc.ocr_needed:
         return [], ""
 
+    pages = []
+    for number, fast in enumerate(doc.pages, 1):
+        body = doc.slow_pages.get(number, "").strip() or fast.strip()
+        for table in doc.tables.get(number, []):
+            if table.strip() and table.strip() not in body:
+                body = (body + "\n\n" + table.strip()).strip()
+        pages.append(body)
+
     # Use benchmark/flow.py select_snippets pages as priority anchors when available
     anchor_pages: set[int] = {1}
     if _bench_flow is not None:
         try:
-            _, snippets = _bench_flow.select_snippets(doc.pages, 4)
+            _, snippets = _bench_flow.select_snippets(pages, 4)
             for pg_no, _ in snippets:
                 anchor_pages.add(int(pg_no))
         except Exception:
             pass
 
-    scored = [
-        (
-            score_page_signal(pg + doc.ocr_pages.get(idx, ""), idx, doc.page_count)
-            + (5 if idx in doc.ocr_pages else 0) + (2.5 if idx in anchor_pages else 0.0),
-            idx,
-        )
-        for idx, pg in enumerate(doc.pages, 1)
-    ]
+    scored = []
+    for idx, pg in enumerate(pages, 1):
+        if not pg and idx not in doc.ocr_pages:
+            continue
+        score = score_page_signal(pg + doc.ocr_pages.get(idx, ""), idx, doc.page_count)
+        if idx in doc.ocr_pages:
+            score += 5
+        if idx in anchor_pages:
+            score += 2.5
+        if pg and (idx in doc.slow_pages or idx in doc.tables) and len(pg) < 60:
+            score = max(score, 0.5)
+        scored.append((score, idx))
     scored.sort(key=lambda item: (-item[0], item[1]))
 
     chosen_nums = sorted([idx for sc, idx in scored[:max_pages] if sc > 0] or [1])
@@ -301,7 +364,7 @@ def select_high_signal_pages(
     # Reserve space for images even when long native pages fill the input window.
     images = [n for n in chosen_nums if n in doc.ocr_pages]
     if images:
-        allowance = max_chars if not any(p.strip() for p in doc.pages) else max_chars // 3
+        allowance = max_chars if not any(pages) else max_chars // 3
         for n in images:
             label = f"\n===== [Page {n} / {doc.page_count}] [OCR unverified] =====\n"
             size = allowance // len(images) - len(label)
@@ -311,15 +374,18 @@ def select_high_signal_pages(
                 used_chars += len(block)
                 final_pages.append(n)
     for pg_no in chosen_nums:
-        body = doc.pages[pg_no - 1].strip()
+        body = pages[pg_no - 1]
         if not body:
             continue
         header = f"\n===== [Page {pg_no} / {doc.page_count}] =====\n"
         remaining = max_chars - used_chars - len(header)
-        if remaining < 300:
+        if remaining <= 0:
             break
         if len(body) > remaining:
-            body = body[:remaining-18] + "\n...[truncated]..."
+            marker = "\n...[truncated]..."
+            if remaining <= len(marker):
+                break
+            body = body[:remaining-len(marker)] + marker
         parts.append(header + body)
         used_chars += len(header) + len(body)
         final_pages.append(pg_no)

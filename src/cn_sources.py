@@ -10,6 +10,7 @@ from urllib.robotparser import RobotFileParser
 
 from bs4 import BeautifulSoup
 
+from .article_filter import classify_article_metadata
 from .db import sha256_bytes, sha256_text
 from .reports_feed import cn_direct_then_proxy_read
 from .source_policy import article_fields
@@ -76,7 +77,11 @@ def _links(soup, listing):
     seen = set()
     for anchor in soup.select("a[href]"):
         title = " ".join(anchor.stripped_strings) or anchor.get("title", "").strip()
-        if not TOPIC.search(title) or re.search("高频|微结构|做市|招聘", title):
+        if (
+            not TOPIC.search(title)
+            or re.search("高频|微结构|做市|招聘", title)
+            or not classify_article_metadata(title, source_kind="cn_industry").keep
+        ):
             continue
         url = _news_url(listing, anchor["href"])
         if url and url not in seen:

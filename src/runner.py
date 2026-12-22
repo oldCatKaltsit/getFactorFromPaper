@@ -17,10 +17,17 @@ from typing import Any
 
 from . import PACKAGE_ROOT, PROMPTS_DIR
 from .activity import AgentActivityTracker
+from .article_filter import classify_article_body, is_abstract_only_record
 from .db import StateStore
 from .dedup import DedupConfig, DedupDecision, FactorDeduplicator, pack_fingerprint
 from .dsl_checker import DSLChecker
 from .hooks import (
+    E_MISSING_PAGE_EVIDENCE,
+    E_NON_FACTOR_REPORT,
+    E_NO_FORMULA,
+    E_NO_FULLTEXT_UNVERIFIED,
+    E_OCR_OR_TABLE_FAIL,
+    EvidenceCheckResult,
     canonical_factor_hash,
     hook_check_duplicate,
     hook_export_outputs,
@@ -32,7 +39,7 @@ from .hooks import (
 )
 from .ingest import ingest_arxiv, ingest_catalog_seeds, ingest_inbox
 from .llm_client import MockLLMClient, OpenAICompatClient, parse_json_payload
-from .parser import parse_document, select_high_signal_pages
+from .parser import ParsedDocument, parse_document, select_high_signal_pages
 
 try:
     from .parser import is_low_signal_document
@@ -69,6 +76,133 @@ def build_user_prompt(article: dict[str, Any], selected_pages: list[int], sliced
     )
 
 
+_BODY_FILTER_SOURCES = {
+    "eastmoney_report", "sina_report", "cn_industry", "cn_openalex", "cn_journal", "arxiv", "cn_arxiv",
+}
+_SLOW_RETRY_CODES = {"E_OCR_REVIEW", "E_SYNTAX", "E_MISSING_FIELD"}
+
+
+def _skip_abstract(store, article):
+    local_path = str(article.get("local_path") or "")
+    source_kind = str(article.get("source_kind") or "")
+    remote = source_kind.lower() in {"crossref_abstract", "openalex_reference"}
+    if (remote or local_path.lower().endswith("_abstract.txt")) and is_abstract_only_record(
+        local_path=local_path, source_kind=source_kind
+    ):
+        return _skip_article(store, article, "UNVERIFIED", E_NO_FULLTEXT_UNVERIFIED,
+                             "无本地全文，标记为 UNVERIFIED，不送模型抽因子")
+    return None
+
+
+def _skip_article(store, article, status, code, reason):
+    store.update_article_status(article["article_id"], status, error_msg=reason, inc_retry=False)
+    store.record_blocked(
+        article_id=article["article_id"], work_id=article["work_id"], factor_name="",
+        error_code=code, reason=reason, raw_expr="", payload={"local_path": str(article.get("local_path") or "")},
+    )
+    return {"status": "skipped", "accepted": 0, "blocked": 1, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+
+def _parse_article(article, cache_dir, pdf_cfg) -> tuple[ParsedDocument, bool]:
+    """Return a usable first pass and whether a targeted retry is still available."""
+    local_path = str(article["local_path"])
+    try:
+        doc = parse_document(local_path, cache_dir=cache_dir, pdf_cfg=pdf_cfg)
+    except TypeError as exc:
+        if "unexpected keyword argument 'pdf_cfg'" not in str(exc):
+            raise
+        return parse_document(local_path, cache_dir=cache_dir), False
+
+    garbled = getattr(doc, "garbled_pages", [])
+    needs_recovery = doc.ocr_needed or bool(garbled)
+    max_slow = int(pdf_cfg.get("slow_track_max_pages", 6))
+    existing_slow = getattr(doc, "slow_pages", {})
+    remaining_budget = max(0, max_slow - len(existing_slow))
+    base_eligible = (
+        article.get("region") == "cn"
+        and local_path.lower().endswith(".pdf")
+        and pdf_cfg.get("slow_track_enabled", True)
+        and remaining_budget > 0
+    )
+    can_retry = base_eligible and not (needs_recovery and pdf_cfg.get("auto_slow_on_ocr_or_garbled"))
+    if can_retry and needs_recovery:
+        hints = garbled or range(1, doc.page_count + 1)
+        recovered = _slow_parse(doc, local_path, cache_dir, pdf_cfg, hints)
+        still_remaining = max(0, max_slow - len(getattr(recovered, "slow_pages", {})))
+        return recovered, bool(base_eligible and still_remaining > 0 and not recovered.ocr_needed)
+    return doc, bool(base_eligible and remaining_budget > 0)
+
+
+def _slow_parse(doc, local_path, cache_dir, pdf_cfg, page_hints):
+    limit = int(pdf_cfg.get("slow_track_max_pages", 6))
+    pages = []
+    for n in page_hints:
+        if type(n) is int and 1 <= n <= doc.page_count and n not in pages:
+            pages.append(n)
+            if len(pages) == limit:
+                break
+    if not pages:
+        return doc
+    try:
+        recovered = parse_document(
+            local_path, cache_dir=cache_dir, pdf_cfg=pdf_cfg,
+            trigger_slow_track=True, slow_page_hints=pages,
+        )
+        return doc if recovered.ocr_needed else recovered
+    except Exception:
+        # An optional parser failure must not discard usable first-pass text.
+        return doc
+
+
+def _screen_document(store, article, doc):
+    article_id = article["article_id"]
+    if doc.ocr_needed:
+        store.update_article_status(
+            article_id, "OCR_NEEDED", sha256=doc.sha256, page_count=doc.page_count, error_msg="无可用文本层，待OCR"
+        )
+        store.record_blocked(
+            article_id=article_id, work_id=article["work_id"], factor_name="",
+            error_code=E_OCR_OR_TABLE_FAIL, reason="无可用文本层，跳过大模型调用以节省 Token",
+            raw_expr="", payload={"local_path": str(article["local_path"]), "pages": doc.page_count},
+        )
+        return {"status": "ocr_needed", "accepted": 0, "blocked": 1, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+    low_signal, reason = is_low_signal_document(doc, article)
+    if low_signal:
+        store.update_article_status(
+            article_id, "SKIPPED_LOW_SIGNAL", sha256=doc.sha256, page_count=doc.page_count,
+            error_msg=reason, inc_retry=False,
+        )
+        return {"status": "skipped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+
+    source_kind = str(article.get("source_kind") or "")
+    if source_kind not in _BODY_FILTER_SOURCES:
+        return None
+    # Recovered PDF text and tables are stored separately from the fast text layer.
+    extra = list(getattr(doc, "slow_pages", {}).values())
+    for tables in getattr(doc, "tables", {}).values():
+        extra.extend(tables)
+    body = "\n".join([*doc.pages, *extra])
+    decision = classify_article_body(body, title=str(article.get("title") or ""), source_kind=source_kind)
+    if not decision.keep:
+        return _skip_article(store, article, "SKIPPED_NON_FACTOR", E_NON_FACTOR_REPORT, decision.reason)
+    return None
+
+
+def _model_candidates(parsed, config):
+    max_factors = int(config.get("ingest", {}).get("max_factors_per_article", 10) or 10)
+    candidates = parsed.get("factors") or []
+    if max_factors > 0:
+        candidates = candidates[:max_factors]
+    blocked = parsed.get("blocked_candidates") or []
+    if parsed.get("article_relevant") is False and not candidates and not blocked:
+        blocked = [{
+            "error_code": E_NON_FACTOR_REPORT,
+            "reason": str(parsed.get("article_summary") or "模型判定为非因子研报")[:120],
+        }]
+    return candidates, blocked
+
+
 def hold_ocr_candidate(store, article, candidate, doc):
     if not requires_ocr_review(candidate, doc):
         return False
@@ -80,6 +214,27 @@ def hold_ocr_candidate(store, article, candidate, doc):
         raw_expr=str(candidate.get("formula_expr") or ""), payload=candidate,
     )
     return True
+
+
+def _check_candidate(store, article, cand, doc, strict: bool) -> tuple[EvidenceCheckResult | None, str]:
+    if hold_ocr_candidate(store, article, cand, doc):
+        return None, "E_OCR_REVIEW"
+    expr = str(cand.get("formula_expr") or "").strip()
+    if not expr:
+        code, reason = E_NO_FORMULA, "缺少因子公式 formula_expr"
+    else:
+        ev = hook_verify_evidence(
+            cand, doc, expected_sha256=str(article.get("sha256") or ""), strict=strict,
+        )
+        if not (strict and not ev.verified and ev.error_code == E_MISSING_PAGE_EVIDENCE):
+            return ev, ""
+        code, reason = ev.error_code, ev.notes
+    store.record_blocked(
+        article_id=article["article_id"], work_id=article["work_id"],
+        factor_name=str(cand.get("name_en") or cand.get("name_cn") or ""),
+        error_code=code, reason=reason, raw_expr=expr, payload=cand,
+    )
+    return None, code
 
 
 def _format_dedup_reason(decision: DedupDecision) -> str:
@@ -410,47 +565,57 @@ class FactorMiningRunner:
 
     def _process_one_body(self, article: dict[str, Any], worker_id: str, run_id: str) -> dict[str, Any]:
         article_id = article["article_id"]
-        work_id = article["work_id"]
-        local_path = article.get("local_path") or ""
+        local_path = str(article.get("local_path") or "")
+        skipped = _skip_abstract(self.store, article)
+        if skipped:
+            return skipped
         if not local_path or not Path(local_path).is_file():
             self.store.update_article_status(article_id, "FAILED", error_msg="本地文件不存在", inc_retry=True)
             return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
 
+        pdf_cfg = self.config.get("pdf_parser") or {}
         try:
-            doc = parse_document(local_path, cache_dir=self.cache_dir)
+            doc, can_retry = _parse_article(article, self.cache_dir, pdf_cfg)
         except Exception as e:
             self.store.update_article_status(article_id, "FAILED", error_msg=f"解析失败: {e}", inc_retry=True)
             return {"status": "failed", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
 
-        if doc.ocr_needed:
-            self.store.update_article_status(
-                article_id, "OCR_NEEDED", sha256=doc.sha256, page_count=doc.page_count, error_msg="无可用文本层，待OCR"
-            )
-            self.store.record_blocked(
-                article_id=article_id,
-                work_id=work_id,
-                factor_name="",
-                error_code="E_OCR_NEEDED",
-                reason="PDF 无文本层，跳过大模型调用以节省 Token",
-                raw_expr="",
-                payload={"local_path": local_path, "pages": doc.page_count},
-            )
-            return {"status": "ocr_needed", "accepted": 0, "blocked": 1, "gaps": 0, "tokens": 0, "cost": 0.0}
-
-        low_signal, reason = is_low_signal_document(doc, article)
-        if low_signal:
-            self.store.update_article_status(
-                article_id, "SKIPPED_LOW_SIGNAL", sha256=doc.sha256, page_count=doc.page_count,
-                error_msg=reason, inc_retry=False,
-            )
-            return {"status": "skipped", "accepted": 0, "blocked": 0, "gaps": 0, "tokens": 0, "cost": 0.0}
+        skipped = _screen_document(self.store, article, doc)
+        if skipped:
+            return skipped
 
         broker = (article.get("source_kind") in ("eastmoney_report", "sina_report")
                   or article.get("source_type") == "broker_research")
-        selected_pages, sliced_text = select_high_signal_pages(
-            doc, max_pages=max(8, self.max_pages) if broker else self.max_pages,
-            max_chars=max(16000, self.max_chars) if broker else self.max_chars,
-        )
+        limits = {
+            "max_pages": max(8, self.max_pages) if broker else self.max_pages,
+            "max_chars": max(16000, self.max_chars) if broker else self.max_chars,
+        }
+        selection = select_high_signal_pages(doc, **limits)
+        retry_pages: list[int] = []
+        result = self._extract_document(article, worker_id, run_id, doc, selection, retry_pages)
+        if result["status"] != "done":
+            return result
+        if can_retry and not result["accepted"] and retry_pages and not self._stop_event.is_set():
+            recovered = _slow_parse(doc, local_path, self.cache_dir, pdf_cfg, retry_pages)
+            updated = select_high_signal_pages(recovered, **limits)
+            if not recovered.ocr_needed and updated[1] and updated[1] != selection[1]:
+                doc = recovered
+                retry = self._extract_document(article, worker_id, run_id, doc, updated, [])
+                # Keep the initial audit trail and account for both attempts, even on a budget stop.
+                for key in ("blocked", "gaps", "tokens", "cost"):
+                    retry[key] += result[key]
+                result = retry
+        if result["status"] == "done":
+            self.store.update_article_status(article_id, "DONE", sha256=doc.sha256, page_count=doc.page_count)
+        return result
+
+    def _extract_document(
+        self, article: dict[str, Any], worker_id: str, run_id: str, doc: ParsedDocument,
+        selection: tuple[list[int], str], retry_pages: list[int],
+    ) -> dict[str, Any]:
+        article_id = article["article_id"]
+        work_id = article["work_id"]
+        selected_pages, sliced_text = selection
         user_prompt = build_user_prompt(article, selected_pages, sliced_text)
 
         # Call LLM (Variable Intelligence layer)
@@ -468,7 +633,8 @@ class FactorMiningRunner:
                     doc, max_pages=min(3, self.max_pages), max_chars=min(6000, self.max_chars),
                 )
                 user_prompt = build_user_prompt(article, selected_pages, sliced_text) + (
-                    "\n\n请简洁思考、不要展开长篇推演，仅提取最明确的最多 3 个闭式因子，blocked_candidates 留空 []，直接输出紧凑 JSON，若无明确闭式公式则返回 {\"article_relevant\":false,\"article_summary\":\"\",\"factors\":[],\"blocked_candidates\":[]}"
+                    "\n\n请简洁思考，仅提取最明确的最多 3 个闭式因子，保留证据定位、原始窗口和歧义说明。"
+                    "缺少公式时在 blocked_candidates 中简报原因，仅非因子文章标记 article_relevant 为 false。直接输出紧凑 JSON。"
                 )
                 hint = last_err_hint.lower()
                 self._set_active(article, worker_id, run_id, "排队等待紧凑重试", page_count=doc.page_count, selected_pages=selected_pages)
@@ -521,10 +687,22 @@ class FactorMiningRunner:
         blocked = 0
         gaps = 0
 
-        # Record model-reported non-closed-form / incomplete blocked candidates
-        for bc in parsed.get("blocked_candidates") or []:
+        retry_without_page = False
+
+        def note_retry(code, candidate):
+            nonlocal retry_without_page
+            if str(code) in _SLOW_RETRY_CODES:
+                page = candidate.get("definition_page")
+                if type(page) is int and 1 <= page <= doc.page_count:
+                    retry_pages.append(page)
+                else:
+                    retry_without_page = True
+
+        candidates, reported_blocks = _model_candidates(parsed, self.config)
+        for bc in reported_blocks:
             if not isinstance(bc, dict):
                 continue
+            note_retry(bc.get("error_code"), bc)
             self.store.record_blocked(
                 article_id=article_id,
                 work_id=work_id,
@@ -538,17 +716,15 @@ class FactorMiningRunner:
 
         # Deterministic Hook 1 -> Hook 2 -> bounded repair -> Hook 3
         self._set_active(article, worker_id, run_id, "Hook核验入库")
-        for cand in parsed.get("factors") or []:
+        strict = bool(self.config.get("scheduler", {}).get("strict_evidence", False))
+        for cand in candidates:
             if not isinstance(cand, dict):
                 continue
-            if hold_ocr_candidate(self.store, article, cand, doc):
+            ev, code = _check_candidate(self.store, article, cand, doc, strict)
+            if ev is None:
+                note_retry(code, cand)
                 blocked += 1
                 continue
-            ev = hook_verify_evidence(
-                cand, doc,
-                expected_sha256=str(article.get("sha256") or ""),
-                strict=bool(self.config.get("scheduler", {}).get("strict_evidence", False)),
-            )
             dsl = hook_validate_dsl(self.checker, cand)
 
             # Bounded 1-shot syntax repair ONLY for E_SYNTAX (never bypass E_UNKNOWN_OP or E_LOOKAHEAD!)
@@ -585,6 +761,7 @@ class FactorMiningRunner:
                         pass
 
             if not dsl.ok:
+                note_retry(dsl.error_code, cand)
                 # Emit automatic Operator Gap Request on E_UNKNOWN_OP
                 if dsl.error_code == "E_UNKNOWN_OP":
                     for uop in dsl.unknown_operators:
@@ -642,9 +819,8 @@ class FactorMiningRunner:
             elif inserted:
                 accepted += 1
 
-        self.store.update_article_status(
-            article_id, "DONE", sha256=doc.sha256, page_count=doc.page_count
-        )
+        if retry_without_page:
+            retry_pages.extend(selected_pages)
         return {"status": "done", "accepted": accepted, "blocked": blocked, "gaps": gaps, "tokens": tokens_used, "cost": cost_used}
 
     def run_batch(
@@ -850,12 +1026,13 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
         ocr_skipped = 0
         for art in articles:
             lp = art.get("local_path") or ""
-            if not lp or not Path(lp).is_file():
+            if _skip_abstract(store, art) or not lp or not Path(lp).is_file():
                 continue
-            doc = parse_document(lp, cache_dir=args.cache)
-            if doc.ocr_needed:
-                store.update_article_status(art["article_id"], "OCR_NEEDED", sha256=doc.sha256, page_count=doc.page_count, error_msg="无可用文本层，待OCR")
-                ocr_skipped += 1
+            doc, _ = _parse_article(art, args.cache, config.get("pdf_parser") or {})
+            skipped = _screen_document(store, art, doc)
+            if skipped:
+                if skipped["status"] == "ocr_needed":
+                    ocr_skipped += 1
                 continue
             pgs, sliced = select_high_signal_pages(doc, max_pages=max_pages, max_chars=max_chars)
             chunk_path = args.chunks_dir / f"{art['article_id']}.md"
@@ -882,13 +1059,17 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
             art = articles_by_id.get(aid)
             if not art or not art.get("local_path") or not Path(art["local_path"]).is_file():
                 continue
-            doc = parse_document(art["local_path"], cache_dir=args.cache)
+            if _skip_abstract(store, art):
+                blocked += 1
+                continue
+            doc, _ = _parse_article(art, args.cache, config.get("pdf_parser") or {})
             try:
                 parsed = parse_json_payload(jf.read_text(encoding="utf-8"))
             except Exception as e:
                 store.update_article_status(aid, "FAILED", error_msg=f"JSON 解析失败: {e}", inc_retry=True)
                 continue
-            for bc in parsed.get("blocked_candidates") or []:
+            candidates, reported_blocks = _model_candidates(parsed, config)
+            for bc in reported_blocks:
                 if isinstance(bc, dict):
                     store.record_blocked(
                         article_id=aid, work_id=art["work_id"],
@@ -897,17 +1078,14 @@ def _dispatch_cli(args: argparse.Namespace, config: dict[str, Any], store: State
                         reason=str(bc.get("reason", "")), raw_expr="", payload=bc,
                     )
                     blocked += 1
-            for cand in parsed.get("factors") or []:
+            strict = bool(config.get("scheduler", {}).get("strict_evidence", False))
+            for cand in candidates:
                 if not isinstance(cand, dict):
                     continue
-                if hold_ocr_candidate(store, art, cand, doc):
+                ev, _ = _check_candidate(store, art, cand, doc, strict)
+                if ev is None:
                     blocked += 1
                     continue
-                ev = hook_verify_evidence(
-                    cand, doc,
-                    expected_sha256=str(art.get("sha256") or ""),
-                    strict=bool(config.get("scheduler", {}).get("strict_evidence", False)),
-                )
                 dsl = hook_validate_dsl(checker, cand)
                 if not dsl.ok:
                     if dsl.error_code == "E_UNKNOWN_OP":

@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import urllib.request
+from datetime import date, timedelta
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from urllib.parse import quote, urlsplit
 
 from bs4 import BeautifulSoup
 
+from .article_filter import classify_article_body, classify_article_metadata
 from .source_policy import article_fields
 from .db import sha256_bytes
 
@@ -42,7 +44,7 @@ def refresh(store, folder, cfg):
     rows = ROW.findall(text)
     if not rows and "研报名称" not in text:
         raise ValueError("Unrecognized report index")
-    matches = [row for row in rows if any(k in row[0] for k in cfg["report_keywords"])]
+    matches = [row for row in rows if _matches(row[0], cfg)]
     matches.sort(key=lambda row: not re.search(r"金融工程|私募|选股|中低频|多因子", row[0]))
     leads = [row for row in rows if row not in matches and
              re.search(r"高股息|估值|景气度|高频|轮动|量化|因子|超额收益|动量|均值回归|拥挤度|行业配置|基本面|中低频|周频|月频|量价|私募|指数增强|选股", row[0])]
@@ -193,6 +195,8 @@ def _report_read(url, limit=5_000_000):
 
 
 def _matches(title, cfg):
+    if not classify_article_metadata(title, source_kind="broker_research").keep:
+        return False
     if _NOISE.search(title) and not _QUANT.search(title):
         return False
     keywords = cfg.get("report_keywords") or []
@@ -229,12 +233,13 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
                          qtype: int = 2, max_downloads: int | None = None,
                          on_progress=None) -> dict[str, Any]:
     limit = max_downloads if max_downloads is not None else int(cfg.get("report_downloads", 0))
+    end_time = (date.today() + timedelta(days=7)).isoformat()
     if qtype == 2:
         url = ("https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2023-01-01"
-               f"&endTime=2027-01-01&pageNo={page}&qType=2")
+               f"&endTime={end_time}&pageNo={page}&qType=2")
     elif qtype == 1:
         url = (f"https://reportapi.eastmoney.com/report/list?pageNo={page}&pageSize=100"
-               "&qType=1&beginTime=2023-01-01&endTime=2027-01-01")
+               f"&qType=1&beginTime=2023-01-01&endTime={end_time}")
     else:
         raise ValueError("qtype must be 1 or 2")
     if on_progress:
@@ -337,6 +342,9 @@ def ingest_sina_reports(store, folder: Path, cfg: dict[str, Any], *, page: int =
         try:
             body = _sina_body(_report_read(url))
             if len(re.sub(r"\s", "", body)) < 200:
+                result["skipped"] += 1
+                continue
+            if not classify_article_body(body, title=title, source_kind="sina_report").keep:
                 result["skipped"] += 1
                 continue
             raw = (f"Title: {title}\nInstitution: {org}\nDate: {date}\nURL: {url}\n"
