@@ -468,15 +468,16 @@ class FactorMiningRunner:
                     doc, max_pages=min(3, self.max_pages), max_chars=min(6000, self.max_chars),
                 )
                 user_prompt = build_user_prompt(article, selected_pages, sliced_text) + (
-                    "\n\n请仅提取最明确的最多 3 个闭式因子，blocked_candidates 留空 []，直接输出紧凑 JSON，"
-                    '若无明确闭式公式则返回 {"article_relevant":false,"article_summary":"","factors":[],"blocked_candidates":[]}'
+                    "\n\n请简洁思考、不要展开长篇推演，仅提取最明确的最多 3 个闭式因子，blocked_candidates 留空 []，直接输出紧凑 JSON，若无明确闭式公式则返回 {\"article_relevant\":false,\"article_summary\":\"\",\"factors\":[],\"blocked_candidates\":[]}"
                 )
                 hint = last_err_hint.lower()
+                self._set_active(article, worker_id, run_id, "排队等待紧凑重试", page_count=doc.page_count, selected_pages=selected_pages)
                 with self._compact_sem:
                     if last_status != "ok" or "timed out" in hint or "http 400" in hint or "http 422" in hint:
-                        override = min(int(getattr(self.client, "max_tokens", 8192) or 8192), 8192)
+                        override = min(int(getattr(self.client, "max_tokens", 8192) or 8192), 4096)
                     else:
                         override = getattr(self.client, "max_tokens_cap", 16384)
+                    self._set_active(article, worker_id, run_id, "紧凑模式提取", page_count=doc.page_count, selected_pages=selected_pages)
                     result = self._call(user_prompt, worker_id, run_id, article_id, stage, max_tokens_override=override)
             else:
                 result = self._call(user_prompt, worker_id, run_id, article_id, stage)

@@ -76,13 +76,70 @@ class TestTimeoutAnd512kGuard(unittest.TestCase):
                     local_path=str(doc), status="READY",
                 )
                 article = store.fetch_pending_articles(limit=10)[0]
-                result = runner._process_one(article, "agent-01", "run_timeout")
+                stages: list[str] = []
+                original_set_active = runner._set_active
+
+                def record_stage(*args, **kwargs):
+                    stages.append(args[3] if len(args) > 3 else kwargs.get("stage"))
+                    return original_set_active(*args, **kwargs)
+
+                with patch.object(runner, "_set_active", side_effect=record_stage):
+                    result = runner._process_one(article, "agent-01", "run_timeout")
                 self.assertEqual(result["status"], "done")
                 self.assertEqual(len(stub.overrides), 2)
                 self.assertIsNotNone(stub.overrides[1])
-                self.assertLessEqual(stub.overrides[1], 8192)
-                self.assertEqual(stub.overrides[1], 8192)
+                self.assertEqual(stub.overrides[1], 4096)
+                self.assertLessEqual(stub.overrides[1], 4096)
+                self.assertIn("排队等待紧凑重试", stages)
+                self.assertIn("紧凑模式提取", stages)
+                self.assertLess(
+                    stages.index("排队等待紧凑重试"),
+                    stages.index("紧凑模式提取"),
+                )
                 self.assertEqual(store.article_status_counts(), {"DONE": 1})
+
+    def test_timeout_fails_fast_without_retrying_four_times_while_503_retries(self):
+        client = OpenAICompatClient(
+            base_url="http://mock.local/v1", model="deepseek-test", api_key="test",
+            max_retries=3, retry_backoff_sec=0.0, rps=1000,
+        )
+        self.assertEqual(client.timeout_retries, 0)
+        with patch("src.llm_client.time.sleep", return_value=None):
+            with patch.object(
+                client, "_open", side_effect=TimeoutError("The read operation timed out")
+            ) as opened:
+                resp = client.chat("system", "user")
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual(resp.status, "timeout")
+
+            with patch.object(
+                client, "_open", side_effect=urllib.error.URLError(TimeoutError("timed out"))
+            ) as opened:
+                resp = client.chat("system", "user")
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual(resp.status, "timeout")
+
+            retry_client = OpenAICompatClient(
+                base_url="http://mock.local/v1", model="deepseek-test", api_key="test",
+                max_retries=3, retry_backoff_sec=0.0, rps=1000, timeout_retries=1,
+            )
+            with patch.object(
+                retry_client, "_open", side_effect=TimeoutError("The read operation timed out")
+            ) as opened:
+                resp = retry_client.chat("system", "user")
+            self.assertEqual(opened.call_count, 2)
+            self.assertEqual(resp.status, "timeout")
+
+            http_client = OpenAICompatClient(
+                base_url="http://mock.local/v1", model="deepseek-test", api_key="test",
+                max_retries=2, retry_backoff_sec=0.0, rps=1000,
+            )
+            err = urllib.error.HTTPError(
+                "http://mock.local/v1", 503, "Service Unavailable", {}, None
+            )
+            with patch.object(http_client, "_open", side_effect=err) as opened:
+                http_client.chat("system", "user")
+            self.assertEqual(opened.call_count, 3)
 
     def test_reports_noise_blocks_macro_us_dailies_keeps_quant(self):
         self.assertFalse(_matches("美股市场速览：资金流入放缓 风格行业分化", {}))

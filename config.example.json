@@ -31,6 +31,7 @@
     "max_workers": 50,
     "requests_per_second": 25,
     "max_retries": 3,
+    "timeout_retries": 0,
     "retry_backoff_sec": 1.5,
     "syntax_repair_retries": 1
   },

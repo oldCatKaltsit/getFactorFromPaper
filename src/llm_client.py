@@ -81,6 +81,7 @@ class OpenAICompatClient:
         response_format_json: bool = True,
         rps: float = 25.0,
         max_retries: int = 3,
+        timeout_retries: int = 0,
         retry_backoff_sec: float = 1.5,
         verify_ssl: bool = True,
         bypass_proxy: bool = False,
@@ -95,6 +96,10 @@ class OpenAICompatClient:
         self.response_format_json = response_format_json
         self.limiter = RateLimiter(rps)
         self.max_retries = max_retries
+        try:
+            self.timeout_retries = max(0, int(timeout_retries))
+        except (TypeError, ValueError):
+            self.timeout_retries = 0
         self.retry_backoff_sec = retry_backoff_sec
         self.verify_ssl = bool(verify_ssl)
         self.bypass_proxy = bool(bypass_proxy)
@@ -128,6 +133,7 @@ class OpenAICompatClient:
             response_format_json=bool(prov.get("response_format_json", True)),
             rps=float(conc.get("requests_per_second", 25.0)),
             max_retries=int(conc.get("max_retries", 3)),
+            timeout_retries=conc.get("timeout_retries", 0),
             retry_backoff_sec=float(conc.get("retry_backoff_sec", 1.5)),
             verify_ssl=bool(prov.get("verify_ssl", True)),
             bypass_proxy=bool(prov.get("bypass_proxy", False)),
@@ -204,6 +210,7 @@ class OpenAICompatClient:
 
         last_err = ""
         last_status = "error"
+        timeout_attempts = 0
         for attempt in range(self.max_retries + 1):
             self.limiter.acquire()
             t0 = time.perf_counter()
@@ -251,12 +258,25 @@ class OpenAICompatClient:
             except Exception as e:
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 last_err = f"{type(e).__name__}: {e}"
-                timed_out = isinstance(e, TimeoutError) or "timed out" in last_err.lower()
+                timed_out = (
+                    isinstance(e, TimeoutError)
+                    or isinstance(getattr(e, "reason", None), TimeoutError)
+                    or "timed out" in last_err.lower()
+                )
                 last_status = "timeout" if timed_out else "error"
+                if timed_out:
+                    if timeout_attempts < self.timeout_retries and attempt < self.max_retries:
+                        timeout_attempts += 1
+                        sleep_s = min(
+                            12.0,
+                            self.retry_backoff_sec * (2 ** (timeout_attempts - 1))
+                            + random.uniform(0.5, 2.0),
+                        )
+                        time.sleep(sleep_s)
+                        continue
+                    return LLMResponse("", 0, 0, 0, latency_ms, self.model, "timeout", last_err)
                 if attempt < self.max_retries:
                     sleep_s = self.retry_backoff_sec * (2 ** attempt)
-                    if timed_out:
-                        sleep_s = min(12.0, sleep_s + random.uniform(0.5, 2.0))
                     time.sleep(sleep_s)
                     continue
                 return LLMResponse("", 0, 0, 0, latency_ms, self.model, last_status, last_err)

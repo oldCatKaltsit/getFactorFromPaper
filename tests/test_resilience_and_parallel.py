@@ -274,7 +274,7 @@ class TestResilienceAndParallel(unittest.TestCase):
                 self.assertEqual(res["articles_done"], 1)
                 self.assertEqual(res["factors_accepted"], 1)
                 self.assertEqual(len(client.calls), 2)
-                self.assertEqual(client.calls[1][1], 8192)
+                self.assertEqual(client.calls[1][1], 4096)
 
 
 if __name__ == "__main__":
