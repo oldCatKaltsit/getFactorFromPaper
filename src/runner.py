@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import PACKAGE_ROOT, PROMPTS_DIR
-from .activity import AgentActivityTracker
+from .activity import AgentActivityTracker, _atomic_write
 from .article_filter import classify_article_body, is_abstract_only_record
 from .db import StateStore
 from .dedup import DedupConfig, DedupDecision, FactorDeduplicator, pack_fingerprint
@@ -401,8 +401,7 @@ class FactorMiningRunner:
         self.client = client
         self.cache_dir = cache_dir
         self.output_dir = output_dir
-        self.max_workers = max_workers or int(config.get("concurrency", {}).get("max_workers", 50))
-        self._compact_sem = threading.Semaphore(max(2, min(6, max(1, self.max_workers) // 4 or 2)))
+        self.update_max_workers(max_workers or int(config.get("concurrency", {}).get("max_workers", 50)))
         self.system_prompt = load_system_prompt(prompt_path)
         self.checker = DSLChecker()
         if deduplicator is not None:
@@ -421,6 +420,11 @@ class FactorMiningRunner:
         self._stats_lock = threading.Lock()
         self._budget_tripped = False
         self._activity_lock = threading.Lock()
+        self._active_write_lock = threading.Lock()
+        self._last_active_flush = 0.0
+        self._active_flush_interval = 0.20
+        self._active_dirty = False
+        self._active_run_id = ""
         self._active_articles: dict[str, dict[str, Any]] = {}
         self.activity = AgentActivityTracker(self.output_dir.parent)
         self.activity_file = self.output_dir.parent / "active_articles.json"
@@ -428,26 +432,41 @@ class FactorMiningRunner:
         self.guard = None
         self.retry_limit = 3
 
-    def _flush_active_locked(self, run_id: str = "") -> None:
-        payload = {
-            "pid": os.getpid(),
-            "run_id": run_id,
-            "updated_ts": time.time(),
-            "active": sorted(
-                self._active_articles.values(),
-                key=lambda x: (x.get("started_at", 0.0), x.get("worker_id", "")),
-            ),
-        }
-        tmp = self.activity_file.with_suffix(".json.tmp")
-        raw = json.dumps(payload, ensure_ascii=False)
-        for _ in range(3):
-            try:
-                self.activity_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_text(raw, encoding="utf-8")
-                os.replace(tmp, self.activity_file)
+    def update_max_workers(self, workers: int) -> None:
+        self.max_workers = max(1, int(workers))
+        self._compact_sem = threading.Semaphore(max(8, min(self.max_workers, self.max_workers // 2)))
+
+    def _flush_active(self, run_id: str = "", *, force: bool = False) -> None:
+        if not self._active_write_lock.acquire(blocking=force):
+            return
+        try:
+            with self._activity_lock:
+                now = time.monotonic()
+                if not force and self._last_active_flush and now - self._last_active_flush < self._active_flush_interval:
+                    return
+                if not force and not self._active_dirty:
+                    return
+                active = sorted(
+                    self._active_articles.values(),
+                    key=lambda x: (x.get("started_at", 0.0), x.get("worker_id", "")),
+                )
+                effective_run_id = run_id or self._active_run_id
+                self._active_dirty = False
+                self._last_active_flush = now
+            payload = {"pid": os.getpid(), "run_id": effective_run_id, "updated_ts": time.time(), "active": active}
+            if not _atomic_write(self.activity_file, payload):
+                with self._activity_lock:
+                    self._active_dirty = True
+        finally:
+            self._active_write_lock.release()
+
+    def flush_active(self) -> None:
+        """Flush any coalesced active-article state immediately."""
+        with self._activity_lock:
+            if not self._active_dirty:
                 return
-            except Exception:
-                time.sleep(0.02)
+            run_id = self._active_run_id
+        self._flush_active(run_id, force=True)
 
     def _set_active(
         self,
@@ -477,7 +496,9 @@ class FactorMiningRunner:
                 "stage_at": now,
             }
             self._active_articles[aid] = entry
-            self._flush_active_locked(run_id)
+            self._active_dirty = True
+            self._active_run_id = run_id
+        self._flush_active(run_id)
 
         with suppress(Exception):
             detail = entry["source_kind"] or ""
@@ -492,9 +513,13 @@ class FactorMiningRunner:
 
     def _clear_active(self, article_id: str, run_id: str = "") -> None:
         with self._activity_lock:
-            if article_id in self._active_articles:
-                self._active_articles.pop(article_id, None)
-                self._flush_active_locked(run_id)
+            if self._active_articles.pop(article_id, None) is None:
+                return
+            self._active_dirty = True
+            if run_id:
+                self._active_run_id = run_id
+            empty = not self._active_articles
+        self._flush_active(run_id, force=empty)
 
     def _call(self, prompt, worker_id, run_id, article_id, stage, max_tokens_override=None):
         if self._stop_event.is_set() or (self.guard and self.stop_file.exists()):
@@ -889,7 +914,7 @@ class FactorMiningRunner:
                     self.activity.clear_prefix("agent-")
                 with self._activity_lock:
                     self._active_articles.clear()
-                    self._flush_active_locked(run_id)
+                self._flush_active(run_id, force=True)
 
         stats["wall_seconds"] = round(time.perf_counter() - t0, 3)
         stats["budget_tripped"] = self._budget_tripped

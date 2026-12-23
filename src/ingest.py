@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -35,6 +36,22 @@ _CN_ARXIV_FACTOR_TERMS: tuple[str, ...] = (
 )
 
 
+_ARXIV_API_SEM = threading.Semaphore(2)
+_ARXIV_PACE_LOCK = threading.Lock()
+_ARXIV_NEXT: dict[str, float] = {}
+
+
+def _pace_arxiv_host(url: str) -> None:
+    host = urllib.parse.urlsplit(url).hostname
+    interval = 1.8 if host == "export.arxiv.org" else 0.15
+    with _ARXIV_PACE_LOCK:
+        now = time.monotonic()
+        slot = max(now, _ARXIV_NEXT.get(host, 0.0))
+        _ARXIV_NEXT[host] = slot + interval
+    if slot > now:
+        time.sleep(slot - now)
+
+
 def _http_get(url: str, timeout: int = 30) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -45,7 +62,11 @@ def _http_get_retry(url: str, *, timeout: int = 30, retries: int = 2, base_wait:
     """Retry transient HTTP 429/503 responses politely (skipped when retries <= 0)."""
     for attempt in range(retries + 1):
         try:
-            return _http_get(url, timeout=timeout)
+            with _ARXIV_API_SEM:
+                _pace_arxiv_host(url)
+                if on_progress:
+                    on_progress()
+                return _http_get(url, timeout=timeout)
         except urllib.error.HTTPError as exc:
             if exc.code in (429, 503) and attempt < retries:
                 hdr = (exc.headers or {}).get("Retry-After", "")
@@ -148,10 +169,11 @@ def ingest_arxiv(
                 status = "READY"
             else:
                 try:
-                    time.sleep(delay_sec)
+                    if delay_sec > 0:
+                        _pace_arxiv_host(pdf_url)
                     pdf_bytes = _http_get(pdf_url, timeout=45)
                     if pdf_bytes[:4] == b"%PDF":
-                        part = local_file.with_suffix(".part")
+                        part = local_file.with_suffix(f".{threading.get_ident()}.part")
                         part.write_bytes(pdf_bytes)
                         part.replace(local_file)
                         sha = sha256_bytes(pdf_bytes)
@@ -298,11 +320,11 @@ def ingest_cn_arxiv(
         if not sha:
             try:
                 if delay_sec > 0:
-                    time.sleep(delay_sec)
+                    _pace_arxiv_host(pdf_url)
                 pdf_bytes = _http_get(pdf_url, timeout=45)
                 if pdf_bytes[:4] != b"%PDF":
                     raise ValueError("Response is not a PDF")
-                part = local_file.with_suffix(".part")
+                part = local_file.with_suffix(f".{threading.get_ident()}.part")
                 part.write_bytes(pdf_bytes)
                 part.replace(local_file)
                 sha = sha256_bytes(pdf_bytes)

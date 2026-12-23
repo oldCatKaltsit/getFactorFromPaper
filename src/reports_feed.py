@@ -31,6 +31,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def read(url, limit):
+    _pace_site(url)
     with urllib.request.build_opener(NoRedirect).open(url, timeout=35) as response:
         data = response.read(limit + 1)
         if len(data) > limit:
@@ -67,8 +68,6 @@ def refresh(store, folder, cfg):
         aid = "eastmoney_" + code
         if store.has_article(aid):
             continue
-        if attempts:
-            time.sleep(3)
         attempts += 1
         try:
             pdf = read(url, 30_000_000)
@@ -83,6 +82,8 @@ def refresh(store, folder, cfg):
         except (OSError, ValueError) as exc:
             errors += 1
             if getattr(exc, "code", 0) == 429:
+                if cfg.get("_streaming"):
+                    raise
                 break
     return dict(indexed=len(rows), matched=len(matches), review=len(leads), added=added, failed=errors)
 
@@ -109,18 +110,23 @@ _NEXT_READ = {}
 _ROUTE_CACHE: dict[str, tuple[bool, float]] = {}
 
 
-def _pace_site(url: str, interval: float = 1.05) -> None:
-    if url.startswith(_SINA_ROOT):
-        site = "sina"
-    elif "eastmoney.com" in url or "dfcfw.com" in url:
-        site = "eastmoney"
-    else:
-        site = urlsplit(url).netloc or "default"
+_SITE_PACING = {
+    "reportapi.eastmoney.com": ("eastmoney_api", 0.25),
+    "data.eastmoney.com": ("eastmoney_detail", 0.25),
+    "pdf.dfcfw.com": ("dfcfw_pdf", 0.06),
+    "stock.finance.sina.com.cn": ("sina", 0.25),
+}
+
+
+def _pace_site(url: str, interval: float = 0.35) -> None:
+    host = urlsplit(url).hostname or "default"
+    site, interval = _SITE_PACING.get(host, (host, interval))
     with _READ_LOCK:
-        wait = _NEXT_READ.get(site, 0) - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        _NEXT_READ[site] = time.monotonic() + interval
+        now = time.monotonic()
+        slot = max(now, _NEXT_READ.get(site, 0.0))
+        _NEXT_READ[site] = slot + interval
+    if slot > now:
+        time.sleep(slot - now)
 
 
 def cn_direct_then_proxy_read(
@@ -142,7 +148,7 @@ def cn_direct_then_proxy_read(
         start_direct = cached[0] if (cached and cached[1] > now) else True
     last_exc: Exception | None = None
     for attempt in range(total_attempts):
-        _pace_site(url, 1.05)
+        _pace_site(url)
         use_direct = start_direct if (attempt % 2 == 0) else (not start_direct)
         req_timeout = min(timeout, 4) if (use_direct and attempt == 0 and total_attempts > 1) else timeout
         handlers = []
@@ -165,7 +171,7 @@ def cn_direct_then_proxy_read(
                 return data
         except HTTPError as exc:
             exc.close()
-            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < total_attempts:
+            if exc.code in (500, 502, 503, 504) and attempt + 1 < total_attempts:
                 last_exc = exc
                 time.sleep(0.8 * (attempt + 1))
                 continue
@@ -235,11 +241,11 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
     limit = max_downloads if max_downloads is not None else int(cfg.get("report_downloads", 0))
     end_time = (date.today() + timedelta(days=7)).isoformat()
     if qtype == 2:
-        url = ("https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2023-01-01"
+        url = ("https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2020-01-01"
                f"&endTime={end_time}&pageNo={page}&qType=2")
     elif qtype == 1:
         url = (f"https://reportapi.eastmoney.com/report/list?pageNo={page}&pageSize=100"
-               f"&qType=1&beginTime=2023-01-01&endTime={end_time}")
+               f"&qType=1&beginTime=2020-01-01&endTime={end_time}")
     else:
         raise ValueError("qtype must be 1 or 2")
     if on_progress:
@@ -274,6 +280,8 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
             result["failed"] += 1
             if isinstance(exc, HTTPError):
                 exc.close()
+                if exc.code == 429 and cfg.get("_streaming"):
+                    raise
                 if exc.code in (403, 429):
                     break
     return result
@@ -355,6 +363,8 @@ def ingest_sina_reports(store, folder: Path, cfg: dict[str, Any], *, page: int =
             result["failed"] += 1
             if isinstance(exc, HTTPError):
                 exc.close()
+                if exc.code == 429 and cfg.get("_streaming"):
+                    raise
                 if exc.code in (403, 429):
                     break
     return result

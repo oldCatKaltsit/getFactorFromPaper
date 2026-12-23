@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import urllib.request
+from contextlib import nullcontext
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from itertools import zip_longest
@@ -66,15 +67,25 @@ _HARD_FACTOR = re.compile(
     re.I,
 )
 _PACE_LOCK = threading.Lock()
-_NEXT_REQUEST = 0.0
+_NEXT_REQUEST: dict[str, float] = {}
+_OA_API_SEM = threading.Semaphore(3)
 _RATE_LIMITED_UNTIL = 0.0
+_CONSECUTIVE_429 = 0
+_UPGRADE_TRIED: dict[str, float] = {}
+_UPGRADE_LOCK = threading.Lock()
+
+
+def is_openalex_cooling_down() -> bool:
+    with _PACE_LOCK:
+        return time.monotonic() < _RATE_LIMITED_UNTIL
 
 
 def reset_rate_limit_cooldown() -> None:
     """Clear the shared OpenAlex 429 cooldown timer (for tests)."""
-    global _RATE_LIMITED_UNTIL
+    global _RATE_LIMITED_UNTIL, _CONSECUTIVE_429
     with _PACE_LOCK:
         _RATE_LIMITED_UNTIL = 0.0
+        _CONSECUTIVE_429 = 0
 
 
 def reconstruct_abstract(inverted_index: dict[str, list[int]] | None) -> str:
@@ -105,44 +116,61 @@ def _retry_delay(header, attempt):
     return 2 ** attempt
 
 
-def _fetch(url, limit):
-    global _NEXT_REQUEST, _RATE_LIMITED_UNTIL
-    is_api = url.startswith(_WORKS)
-    max_attempts = 3 if is_api else 1
-    req_timeout = 15 if is_api else 10
-    request = urllib.request.Request(url, headers={
-        "User-Agent": f"FactorResearchBot/1.0 (mailto:{_mailto()})",
-    })
-    for attempt in range(max_attempts):
-        with _PACE_LOCK:
-            now = time.monotonic()
-            if is_api and now < _RATE_LIMITED_UNTIL:
-                raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
-            wait = _NEXT_REQUEST - now
-            if wait > 0:
-                time.sleep(wait)
-            _NEXT_REQUEST = time.monotonic() + (0.5 if is_api else 0.2)
+def _paced_read(request, limit, is_api):
+    global _CONSECUTIVE_429, _RATE_LIMITED_UNTIL
+    url = request.full_url
+    host = urlsplit(url).netloc.lower()
+    if is_api and is_openalex_cooling_down():
+        raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
+    with _OA_API_SEM if is_api else nullcontext():
+        if host == "arxiv.org":
+            from .ingest import _pace_arxiv_host
+            _pace_arxiv_host(url)
+        else:
+            with _PACE_LOCK:
+                now = time.monotonic()
+                if is_api and now < _RATE_LIMITED_UNTIL:
+                    raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
+                slot = max(now, _NEXT_REQUEST.get(host, 0.0))
+                _NEXT_REQUEST[host] = slot + (0.25 if is_api else 0.05)
+            if slot > now:
+                time.sleep(slot - now)
+        if is_api and is_openalex_cooling_down():
+            raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
         try:
-            with urllib.request.urlopen(request, timeout=req_timeout) as response:
+            with urllib.request.urlopen(request, timeout=15 if is_api else 10) as response:
                 final_url = getattr(response, "url", url)
                 if isinstance(final_url, str) and urlsplit(final_url).scheme != "https":
                     raise ValueError("Expected HTTPS")
                 data = response.read(limit + 1)
+                if is_api and getattr(response, "status", 200) == 200:
+                    with _PACE_LOCK:
+                        _CONSECUTIVE_429 = 0
                 if len(data) > limit:
                     raise ValueError("Source file exceeds size limit")
                 return data
         except HTTPError as exc:
+            if is_api and exc.code == 429:
+                with _PACE_LOCK:
+                    _CONSECUTIVE_429 += 1
+                    delay = (30, 90, 240)[min(_CONSECUTIVE_429, 3) - 1]
+                    _RATE_LIMITED_UNTIL = time.monotonic() + delay
+            raise
+
+
+def _fetch(url, limit):
+    is_api = urlsplit(url).hostname == "api.openalex.org"
+    max_attempts = 3 if is_api else 1
+    request = urllib.request.Request(url, headers={
+        "User-Agent": f"FactorResearchBot/1.0 (mailto:{_mailto()})",
+    })
+    for attempt in range(max_attempts):
+        try:
+            return _paced_read(request, limit, is_api)
+        except HTTPError as exc:
             delay = _retry_delay((exc.headers or {}).get("Retry-After"), attempt)
             exc.close()
-            if (
-                attempt == max_attempts - 1
-                or not (exc.code == 429 or 500 <= exc.code < 600)
-                or (exc.code == 429 and delay > 15)
-            ):
-                if is_api and exc.code == 429:
-                    cooldown = min(max(delay, 300.0), 1800.0)
-                    with _PACE_LOCK:
-                        _RATE_LIMITED_UNTIL = max(_RATE_LIMITED_UNTIL, time.monotonic() + cooldown)
+            if attempt == max_attempts - 1 or not 500 <= exc.code < 600:
                 raise
             time.sleep(min(delay, 10.0))
         except (URLError, TimeoutError, HTTPException, OSError):
@@ -208,6 +236,77 @@ def _oa_pdf(item):
         except (ValueError, OSError, HTTPException):
             continue
     return None
+
+
+def _upgrade_candidates(store, limit, *, reserve=False):
+    if limit <= 0:
+        return []
+    query = """SELECT article_id, work_id FROM articles WHERE status='UNVERIFIED'
+               AND (work_id GLOB 'arXiv:?*' OR (work_id GLOB '10.*' AND ?))"""
+    candidates = []
+    include_doi = not is_openalex_cooling_down()
+    with store.transaction() as conn, _UPGRADE_LOCK:
+        now = time.monotonic()
+        while _UPGRADE_TRIED:
+            oldest = next(iter(_UPGRADE_TRIED))
+            if now - _UPGRADE_TRIED[oldest] < 1800:
+                break
+            del _UPGRADE_TRIED[oldest]
+        for aid, work_id in conn.execute(query, (include_doi,)):
+            if aid in _UPGRADE_TRIED:
+                continue
+            candidates.append((aid, work_id))
+            if reserve:
+                _UPGRADE_TRIED[aid] = now
+            if len(candidates) >= limit:
+                break
+    return candidates
+
+
+def upgrade_unverified_articles(store, download_dir: Path, *, limit: int = 8,
+                                on_progress=None) -> dict[str, int]:
+    result = dict(checked=0, upgraded=0, skipped=0, failed=0)
+    batch = _upgrade_candidates(store, limit, reserve=True)
+    unstarted = {aid for aid, _ in batch}
+    try:
+        for aid, work_id in batch:
+            if on_progress:
+                on_progress()
+            if work_id.startswith("10.") and is_openalex_cooling_down():
+                continue
+            unstarted.remove(aid)
+            result["checked"] += 1
+            try:
+                if work_id.startswith("arXiv:"):
+                    arxiv_id = quote(work_id[6:], safe="/")
+                    raw = _fetch(f"https://arxiv.org/pdf/{arxiv_id}.pdf", 25_000_000)
+                else:
+                    work = _query("/https://doi.org/" + quote(work_id, safe="/"))
+                    raw = _oa_pdf(work)
+                if not raw or not raw.startswith(b"%PDF"):
+                    result["skipped"] += 1
+                    continue
+                if Path(aid).name != aid or ":" in aid:
+                    raise ValueError("Invalid article filename")
+                download_dir.mkdir(parents=True, exist_ok=True)
+                path = download_dir / f"{aid}.pdf"
+                path.write_bytes(raw)
+                digest = sha256_bytes(raw)
+                with store.transaction() as conn:
+                    if not conn.execute(
+                        "SELECT 1 FROM articles WHERE article_id=? AND status='UNVERIFIED'", (aid,)
+                    ).fetchone():
+                        result["skipped"] += 1
+                        continue
+                    store.update_article_status(aid, "READY", local_path=str(path), sha256=digest)
+                result["upgraded"] += 1
+            except (OSError, HTTPException, ValueError, TypeError, AttributeError, sqlite3.Error):
+                result["failed"] += 1
+    finally:
+        with _UPGRADE_LOCK:
+            for aid in unstarted:
+                _UPGRADE_TRIED.pop(aid, None)
+    return result
 
 
 def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = False):

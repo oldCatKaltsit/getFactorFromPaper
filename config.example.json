@@ -29,7 +29,7 @@
   },
   "concurrency": {
     "max_workers": 50,
-    "requests_per_second": 25,
+    "requests_per_second": 50,
     "max_retries": 3,
     "timeout_retries": 0,
     "retry_backoff_sec": 1.5,
@@ -100,7 +100,7 @@
     "daily_rmb": 100.0,
     "daily_tokens": 60000000,
     "report_hour": 18,
-    "max_backlog": 200,
+    "max_backlog": 300,
     "crossref_results": 20,
     "catalog": false,
     "report_keywords": [

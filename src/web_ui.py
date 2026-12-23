@@ -1449,13 +1449,25 @@ def collect_status_snapshot(
         except (TypeError, ValueError, OverflowError):
             return default
 
+    scout_active = status_count("scout_active")
+    reader_active = status_count("reader_active")
+    scout_total_cnt = status_count("scout_workers", scouts)
+    reader_total_cnt = status_count("reader_workers", readers)
+    scout_util = round(min(100.0, scout_active * 100.0 / scout_total_cnt), 1) if scout_total_cnt > 0 else 0.0
+    reader_util = round(min(100.0, reader_active * 100.0 / reader_total_cnt), 1) if reader_total_cnt > 0 else 0.0
+    region_snap = _region_snapshot(region_stats, settings["scheduler"])
+    if isinstance(file_status.get("overseas_gate"), dict) and file_status["overseas_gate"].get("starvation_relief"):
+        region_snap["overseas_gate"] = dict(region_snap.get("overseas_gate") or {}, starvation_relief=True)
+
     return {
         "phase": file_status.get("phase", "idle"),
         "dual_engine": bool(file_status.get("dual_engine", False)),
-        "scout_active": status_count("scout_active"),
-        "reader_active": status_count("reader_active"),
-        "scout_workers": status_count("scout_workers", scouts),
-        "reader_workers": status_count("reader_workers", readers),
+        "scout_active": scout_active,
+        "reader_active": reader_active,
+        "scout_workers": scout_total_cnt,
+        "reader_workers": reader_total_cnt,
+        "scout_utilization_pct": scout_util,
+        "reader_utilization_pct": reader_util,
         "updated": file_status.get("updated", ""),
         "errors": file_status.get("errors", {}),
         "budget_reason": file_status.get("budget_reason"),
@@ -1464,7 +1476,7 @@ def collect_status_snapshot(
         "search_cooldown_seconds": cooldown_left,
         "queue": queue,
         "yield_stats": yield_stats,
-        **_region_snapshot(region_stats, settings["scheduler"]),
+        **region_snap,
         "factor_colors": factor_colors,
         "counts": counts,
         "spend": spend,
@@ -2925,8 +2937,11 @@ function renderRatio(st) {
   const ratio = pct % 10 === 0 ? (pct / 10) + ':' + (10 - pct / 10) : pct + '% 国内';
   $('ratioTitle').innerHTML = '国内 / 海外文章占比与 ' + escHtml(ratio) + ' 配比';
   const throttled = st.overseas_throttled;
+  const relief = !!(st.overseas_gate?.starvation_relief);
   const reason = st.overseas_gate?.reason || '';
-  $('overseasGate').innerHTML = `<span class="grade ${throttled ? 'yellow' : 'green'}" title="${escHtml(reason)}">${throttled ? '🟠 海外已节流' : '🟢 海外配额正常'}</span>`;
+  const gateText = relief ? '🔵 策略A应急补水中' : (throttled ? '🟠 海外已节流' : '🟢 海外配额正常');
+  const gateCls = relief ? 'green' : (throttled ? 'yellow' : 'green');
+  $('overseasGate').innerHTML = `<span class="grade ${gateCls}" title="${escHtml(reason)}">${gateText}</span>`;
   $('ratioTick').style.left = pct + '%';
   $('ratioTarget').style.left = 'clamp(64px,' + pct + '%,100% - 64px)';
   $('ratioTarget').innerHTML = '目标 ' + escHtml(ratio);
@@ -3771,8 +3786,13 @@ async function refreshStatus() {
     badge.className = 'badge ' + cls;
     $('statusText').textContent = label;
     const dual = $('dualEngineBadge');
-    dual.hidden = !(st.dual_engine || st.phase === 'running');
-    dual.textContent = `双引擎并行 · Worker 搜索 ${st.scout_active ?? 0}/${st.scout_workers ?? '—'} · Agent 阅读 ${st.reader_active ?? 0}/${st.reader_workers ?? '—'}`;
+    const sAct = st.scout_active ?? 0, sTot = st.scout_workers ?? 0;
+    const rAct = st.reader_active ?? 0, rTot = st.reader_workers ?? 0;
+    dual.hidden = !(st.phase === 'running' || (st.dual_engine && (sAct > 0 || rAct > 0)));
+    const sPct = st.scout_utilization_pct ?? (sTot ? Math.min(100, (sAct * 100 / sTot)).toFixed(1) : '0.0');
+    const rPct = st.reader_utilization_pct ?? (rTot ? Math.min(100, (rAct * 100 / rTot)).toFixed(1) : '0.0');
+    const reliefTag = st.overseas_gate?.starvation_relief ? ' · 策略A补水中' : '';
+    dual.textContent = `双引擎并行 · Worker ${sAct}/${sTot || '—'} (${sPct}%) · Agent ${rAct}/${rTot || '—'} (${rPct}%)${reliefTag}`;
 
     if (proc.running) {
       const rem = proc.remaining_seconds > 0 ? ` · 剩余 ${Math.ceil(proc.remaining_seconds / 60)} 分钟` : ' · 不限时';

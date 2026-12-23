@@ -31,6 +31,7 @@ class TestActivityTracker(unittest.TestCase):
         self.tracker = AgentActivityTracker(self.runs_dir)
 
     def _read_live(self) -> dict:
+        self.tracker.flush_live()
         return json.loads(self.tracker.live_path.read_text(encoding="utf-8"))
 
     def test_set_live_writes_file_and_preserves_started_at(self) -> None:
