@@ -323,6 +323,40 @@ class TestPublishPagesSnapshotAndSettings(unittest.TestCase):
             with self.assertRaises(ValueError):
                 save_safe_settings(cfg_path, example, {"scheduler": {"pages_push_interval_min": 1}})
 
+    def test_publish_real_git_tree_has_no_cr_in_filenames(self) -> None:
+        import subprocess
+        from src.pages_snapshot import publish_pages_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            remote = base / "remote.git"
+            repo = base / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@localhost"], check=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "index.html").write_text("<html>ok</html>\n", encoding="utf-8")
+            db_path = repo / "runs" / "state.sqlite"
+            db_path.parent.mkdir()
+            StateStore(db_path).close()
+
+            res = publish_pages_snapshot(db_path, repo, push=True, branch="gh-pages")
+            self.assertEqual(res["sync_status"], "pushed", res)
+            ls = subprocess.run(
+                ["git", "-C", str(remote), "ls-tree", "-r", "--name-only", "gh-pages"],
+                check=True,
+                capture_output=True,
+            )
+            names = ls.stdout.decode("utf-8").splitlines()
+            self.assertEqual(
+                sorted(names),
+                [".nojekyll", "data/factors_meta.csv", "data/snapshot.json", "index.html"],
+            )
+            self.assertTrue(all("\r" not in n for n in names))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -831,16 +831,20 @@ def _run_git(
     timeout_sec: int = 45,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a git command inside repo_root, capturing decoded output."""
-    return subprocess.run(
+    """Run a git command inside repo_root, sending raw LF UTF-8 bytes on stdin."""
+    raw_input = None if input_text is None else input_text.encode("utf-8")
+    proc = subprocess.run(
         ["git", *args],
         cwd=str(repo_root),
-        input=input_text,
+        input=raw_input,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout_sec,
+    )
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        stdout=(proc.stdout or b"").decode("utf-8", errors="replace"),
+        stderr=(proc.stderr or b"").decode("utf-8", errors="replace"),
     )
 
 
