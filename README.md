@@ -72,13 +72,13 @@ python scripts/launcher.py stop
 
 ## 3. GitHub Pages 在线看板自动同步机制
 
-### 3.1 自动刷新（常量脚本，0 Token）
+### 3.1 自动刷新（常量脚本，0 Token，独立 `gh-pages` 分支）
 
 在本地 Web 控制台勾选「自动同步 GitHub Pages 快照」后，默认每 **30 分钟**检查一次，仅当**因子数**或**已读文献数**发生变化时触发。后台自动执行：
 
-1. 只读读取 `runs/state.sqlite`，脱敏导出 `docs/data/snapshot.json` 与 `docs/data/factors_meta.csv`；
+1. 只读读取 `runs/state.sqlite`，脱敏导出本地 `docs/data/snapshot.json` 与 `docs/data/factors_meta.csv`（均被 `.gitignore` 忽略，不污染代码分支）；
 2. 写入前强制执行 fail-closed 防泄漏扫描，拦截 API Key、Bearer Token、内网 / 私网 IP、本地文件路径以及 CSV 公式注入；
-3. 通过 `git commit --only -- docs/data/...` **仅提交脱敏快照文件**并推送至 `origin/main`；推送异常仅记录日志，绝不中断挖掘主流程。
+3. 通过 Git 底层对象写入（`hash-object` / `mktree` / `commit-tree`）**不切换当前工作分支、不触碰工作区与 `main`**，仅将 `index.html`、`.nojekyll` 与 `data/` 推送至独立 `gh-pages` 分支；严格禁止向 `main`/`master` 直推快照，推送异常仅记录日志，绝不中断挖掘主流程。
 
 ### 3.2 手动触发
 
@@ -88,14 +88,14 @@ python scripts/launcher.py stop
 # 仅导出本地检查，不提交、不推送
 python scripts/export_pages_snapshot.py
 
-# 导出并推送脱敏快照到 origin/main
+# 导出并推送脱敏快照到独立 gh-pages 分支（不触碰 main）
 python scripts/export_pages_snapshot.py --push
 ```
 
 ### 3.3 同步边界
 
 - 自动同步由本地调度器执行；`config.json` 与 `.env*` 的内容不会进入快照；
-- 因子数与已读文献数均无变化时，跳过提交与推送；
+- 对比 `gh-pages` 语义内容无变化（忽略 `generated_at` 时间戳）时跳过提交与推送；
 - 推送失败只记录日志，不回滚本地导出，也不影响采集与提取主流程；
 - 自动同步检查间隔可在控制台调整为 5–1440 分钟，默认 30 分钟。
 
@@ -145,4 +145,18 @@ python scripts/export_pages_snapshot.py --push
 - `config.json`、`.env*`、`runs/`、`inbox/` 均已在 `.gitignore` 中，绝不提交真实密钥、内网 IP 或内部原始文件。
 - GitHub Pages 只接收经过脱敏和 fail-closed 扫描的 `docs/data/` 快照；`config.json` 不会被导出脚本读取。
 - 真实 API Key 仅保留在本地 `config.json`；公开页面与仓库中不出现密钥、Bearer Token 或内网地址。
-- 发布前请确认 `docs/data/` 仅包含脱敏快照，不要提交 `runs/`、`inbox/` 中的原始文献或内部运行数据。
+- 发布前请确认 `docs/data/` 不会被提交到 `main`，在线看板数据统一由独立 `gh-pages` 分支承载。
+
+## 7. 分支结构与 24h Agent / PR 协作规范
+
+为支持「白天排计划与 PR 审查、夜间 Agent 无人值守迭代」，仓库严格执行代码与数据分支分离：
+
+| 分支模式 | 用途 | 合并 / 推送规则 |
+|---|---|---|
+| `main` | 主干代码（受保护） | **严禁直推**；仅接受通过 GitHub Actions CI 并经人工 Review 的 PR 合并 |
+| `gh-pages` | GitHub Pages 静态看板与脱敏快照 | 仅由 `scripts/export_pages_snapshot.py --push` 或控制台自动推送，不存放源码 |
+| `agent/nightly-YYYYMMDD-<topic>` | 夜间无人值守 Agent 开发分支 | 夜间完成代码与单测后自动提 PR，白天由人工核实细节与埋点 |
+| `rsi/YYYYMMDD-<topic>` | 夜间 RSI 自优化实验分支 | 附带实验账本与指标对比后提 PR，严禁修改只读评测集 |
+| `feat/*`、`fix/*`、`chore/*` | 日常人工或协同开发分支 | 通过 PR 合并至 `main` |
+
+详见仓库根目录 [AGENTS.md](AGENTS.md) 与 `.github/PULL_REQUEST_TEMPLATE.md`。

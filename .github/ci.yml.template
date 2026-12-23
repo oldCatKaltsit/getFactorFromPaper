@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run unit test suite
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  repo-hygiene:
+    name: Security & Branch Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check forbidden tracked files and snapshot isolation
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          tracked = subprocess.check_output(
+              ["git", "ls-files"], text=True, encoding="utf-8"
+          ).splitlines()
+
+          forbidden_exact = {
+              "config.json",
+              "docs/data/snapshot.json",
+              "docs/data/factors_meta.csv",
+              "docs/.nojekyll",
+          }
+          forbidden_prefixes = ("runs/", "inbox/", ".env")
+          bad_files = [
+              p for p in tracked
+              if p in forbidden_exact
+              or p.startswith(forbidden_prefixes)
+              or p.endswith((".sqlite", ".sqlite3", ".db", ".key", ".pem"))
+          ]
+          if bad_files:
+              print("ERROR: Forbidden or gh-pages-only files tracked on code branch:")
+              for p in bad_files:
+                  print(f"  - {p}")
+              sys.exit(1)
+
+          secret_patterns = [
+              ("sk_token", re.compile(r"(?i)(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}")),
+              ("gh_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+              ("company_ip", re.compile(r"\b49\.235\.\d{1,3}\.\d{1,3}\b")),
+          ]
+          leaks = []
+          for rel in tracked:
+              if rel.startswith("tests/"):
+                  continue
+              path = Path(rel)
+              if not path.is_file() or path.suffix.lower() in {".png", ".jpg", ".jpeg", ".pdf", ".gif", ".ico"}:
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+              except OSError:
+                  continue
+              for rule_name, pat in secret_patterns:
+                  if pat.search(text):
+                      leaks.append((rel, rule_name))
+          if leaks:
+              print("ERROR: Potential secret or internal IP found in tracked files:")
+              for rel, rule_name in leaks:
+                  print(f"  - {rel} ({rule_name})")
+              sys.exit(1)
+
+          print(f"Hygiene OK: checked {len(tracked)} tracked files.")
+          PY

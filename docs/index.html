@@ -538,7 +538,7 @@
   <ul>
     <li><strong>一键启动本地控制台（Windows）</strong>：克隆仓库后，双击根目录 <code>start_console.bat</code>（或运行 <code>python scripts/launcher.py</code>），浏览器自动打开 <code>http://127.0.0.1:8765</code>。</li>
     <li><strong>本地专属能力</strong>：配置模型 API Key、启停 50 并发双引擎（采集 + 阅读）、调节每日/累计预算上限与解限、手动覆写绿/黄/红分级、查看实时运行日志。</li>
-    <li><strong>更新在线快照</strong>：本地跑完新批次后，执行 <code>python scripts/export_pages_snapshot.py</code> 自动生成脱敏后的 <code>docs/data/snapshot.json</code> 与 <code>docs/data/factors_meta.csv</code> 并 <code>git push</code>，本页面即自动同步更新。</li>
+    <li><strong>更新在线快照</strong>：本地跑完新批次后，执行 <code>python scripts/export_pages_snapshot.py --push</code> 自动生成脱敏后的快照并直接发布到独立 <code>gh-pages</code> 分支（不污染 <code>main</code> 代码分支），本页面即自动同步更新。</li>
   </ul>
 </div>
 

@@ -2258,7 +2258,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="form-group" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
         <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:12.5px;">
           <input id="pages_auto_push" type="checkbox" />
-          <span>🌐 自动同步 GitHub Pages 快照（仅推送脱敏 docs/data/）</span>
+          <span>🌐 自动同步 GitHub Pages 快照（仅推送脱敏快照至独立 gh-pages 分支，不污染 main）</span>
         </label>
         <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
           <span>每</span>

@@ -30,6 +30,8 @@ from urllib.parse import unquote, urlparse
 from src.source_policy import classify_article_source
 
 DEFAULT_REPO_URL = "https://github.com/oldCatKaltsit/getFactorFromPaper"
+DEFAULT_PAGES_BRANCH = "gh-pages"
+PROTECTED_CODE_BRANCHES = frozenset({"main", "master"})
 PAGES_SYNC_PATHS = ("docs/data/snapshot.json", "docs/data/factors_meta.csv", "docs/.nojekyll")
 VALID_COLORS = ("green", "yellow", "red")
 VALID_REGIONS = ("cn", "overseas")
@@ -823,18 +825,92 @@ def _local_proxy_available(
 
 
 def _run_git(
-    repo_root: Path, args: list[str], *, timeout_sec: int = 45
+    repo_root: Path,
+    args: list[str],
+    *,
+    timeout_sec: int = 45,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command inside repo_root, capturing decoded output."""
     return subprocess.run(
         ["git", *args],
         cwd=str(repo_root),
+        input=input_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout_sec,
     )
+
+
+def _run_git_network(
+    repo_root: Path,
+    args: list[str],
+    *,
+    timeout_sec: int = 45,
+) -> subprocess.CompletedProcess[str]:
+    """Run a network git command with automatic local proxy fallback (127.0.0.1:7897)."""
+    res = _run_git(repo_root, args, timeout_sec=timeout_sec)
+    if res.returncode != 0 and _local_proxy_available("127.0.0.1", 7897):
+        res = _run_git(
+            repo_root,
+            [
+                "-c",
+                "http.proxy=http://127.0.0.1:7897",
+                "-c",
+                "https.proxy=http://127.0.0.1:7897",
+                *args,
+            ],
+            timeout_sec=timeout_sec,
+        )
+    return res
+
+
+def _normalize_snapshot_for_diff(raw_json: str) -> Any | None:
+    try:
+        obj = json.loads(raw_json)
+    except ValueError:
+        return None
+    if isinstance(obj, dict):
+        obj = dict(obj)
+        obj.pop("generated_at", None)
+    return obj
+
+
+def _remote_pages_unchanged(
+    repo_root: Path,
+    parent_sha: str,
+    *,
+    snap_path: Path,
+    csv_path: Path,
+    index_path: Path,
+) -> bool:
+    """Return True if gh-pages snapshot data and index.html match parent_sha semantically."""
+    prev_snap = _run_git(repo_root, ["show", f"{parent_sha}:data/snapshot.json"], timeout_sec=15)
+    prev_csv = _run_git(repo_root, ["show", f"{parent_sha}:data/factors_meta.csv"], timeout_sec=15)
+    if prev_snap.returncode != 0 or prev_csv.returncode != 0:
+        return False
+
+    cur_snap_obj = _normalize_snapshot_for_diff(snap_path.read_text(encoding="utf-8"))
+    prev_snap_obj = _normalize_snapshot_for_diff(prev_snap.stdout)
+    if cur_snap_obj is None or cur_snap_obj != prev_snap_obj:
+        return False
+
+    cur_csv = csv_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    old_csv = prev_csv.stdout.lstrip("\ufeff").replace("\r\n", "\n")
+    if cur_csv != old_csv:
+        return False
+
+    if index_path.is_file():
+        prev_idx = _run_git(repo_root, ["show", f"{parent_sha}:index.html"], timeout_sec=15)
+        if prev_idx.returncode != 0:
+            return False
+        cur_idx = index_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        old_idx = prev_idx.stdout.replace("\r\n", "\n")
+        if cur_idx != old_idx:
+            return False
+    return True
 
 
 _RE_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -884,17 +960,31 @@ def publish_pages_snapshot(
     repo_root: Path,
     *,
     push: bool = True,
-    branch: str = "main",
+    branch: str = DEFAULT_PAGES_BRANCH,
     remote: str = "origin",
     timeout_sec: int = 45,
     repo_url: str = DEFAULT_REPO_URL,
 ) -> dict[str, Any]:
-    """Export sanitized Pages snapshot and safely commit/push ONLY docs/data/ paths."""
+    """Export sanitized Pages snapshot and publish via git plumbing to a dedicated branch (gh-pages).
+
+    This NEVER switches branches, NEVER modifies the working tree or git index,
+    and refuses direct pushes to protected code branches (main/master).
+    """
     if push and (not _valid_git_ref(remote) or not _valid_git_ref(branch)):
         return {
             "sync_status": "invalid_ref",
             "pushed": False,
             "detail": "remote or branch name is not allowed",
+            "leak_check": "SKIPPED",
+        }
+    if push and branch.strip().lower() in PROTECTED_CODE_BRANCHES:
+        return {
+            "sync_status": "protected_branch",
+            "pushed": False,
+            "detail": (
+                f"refusing to push Pages snapshot directly to protected code branch "
+                f"'{branch}'; publish to '{DEFAULT_PAGES_BRANCH}' instead"
+            ),
             "leak_check": "SKIPPED",
         }
 
@@ -917,124 +1007,147 @@ def publish_pages_snapshot(
             return {**export_res, "sync_status": "exported_only", "pushed": False, "detail": ""}
 
         try:
-            # Guard 1: Verify HEAD is actually on the target branch (never commit to wrong branch)
-            head = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout_sec=10)
-            if head.returncode != 0:
-                return {
-                    **export_res,
-                    "sync_status": "git_error",
-                    "pushed": False,
-                    "detail": sanitize_public_text(head.stderr or head.stdout),
-                }
-            cur_branch = head.stdout.strip()
-            if cur_branch != branch:
-                return {
-                    **export_res,
-                    "sync_status": "wrong_branch",
-                    "pushed": False,
-                    "detail": f"current branch '{sanitize_public_text(cur_branch)}' != '{branch}'",
-                }
+            snap_path = repo_root / "docs" / "data" / "snapshot.json"
+            csv_path = repo_root / "docs" / "data" / "factors_meta.csv"
+            index_path = repo_root / "docs" / "index.html"
 
-            # Guard 2: Refuse auto-push if local branch has unpushed commits outside PAGES_SYNC_PATHS
-            ahead = _run_git(
-                repo_root,
-                ["diff", "--name-only", f"{remote}/{branch}..HEAD"],
-                timeout_sec=15,
-            )
-            if ahead.returncode == 0:
-                non_pages = [
-                    p.strip()
-                    for p in ahead.stdout.splitlines()
-                    if p.strip() and p.strip() not in PAGES_SYNC_PATHS
-                ]
-                if non_pages:
-                    return {
-                        **export_res,
-                        "sync_status": "unpushed_other_commits",
-                        "pushed": False,
-                        "detail": "local branch has unpushed non-snapshot commits; exported locally without pushing",
-                    }
+            # Best-effort fetch so our commit builds on top of the latest remote gh-pages tip
+            _run_git_network(repo_root, ["fetch", remote, branch], timeout_sec=timeout_sec)
 
-            st = _run_git(
+            parent_sha = ""
+            for ref in (f"refs/remotes/{remote}/{branch}", f"refs/heads/{branch}"):
+                rev = _run_git(repo_root, ["rev-parse", "--verify", "--quiet", ref], timeout_sec=10)
+                if rev.returncode == 0 and rev.stdout.strip():
+                    parent_sha = rev.stdout.strip()
+                    break
+
+            if parent_sha and _remote_pages_unchanged(
                 repo_root,
-                ["status", "--porcelain", "-uall", "--", *PAGES_SYNC_PATHS],
-                timeout_sec=15,
-            )
-            if st.returncode != 0:
-                return {
-                    **export_res,
-                    "sync_status": "git_error",
-                    "pushed": False,
-                    "detail": sanitize_public_text(st.stderr or st.stdout),
-                }
-            if not st.stdout.strip():
+                parent_sha,
+                snap_path=snap_path,
+                csv_path=csv_path,
+                index_path=index_path,
+            ):
                 return {
                     **export_res,
                     "sync_status": "unchanged",
                     "pushed": False,
+                    "branch": branch,
                     "detail": "no snapshot diff",
                 }
 
-            allowed = set(PAGES_SYNC_PATHS)
-            untracked = [
-                line[3:].strip().strip('"')
-                for line in st.stdout.splitlines()
-                if line.startswith("?? ") and line[3:].strip().strip('"') in allowed
-            ]
-            if untracked:
-                ad = _run_git(repo_root, ["add", "--", *untracked], timeout_sec=15)
-                if ad.returncode != 0:
+            # Hash sanitized snapshot blobs directly into git object store (working tree untouched)
+            snap_blob = _run_git(repo_root, ["hash-object", "-w", "--", str(snap_path)], timeout_sec=15)
+            csv_blob = _run_git(repo_root, ["hash-object", "-w", "--", str(csv_path)], timeout_sec=15)
+            nojekyll_blob = _run_git(
+                repo_root, ["hash-object", "-w", "--stdin"], timeout_sec=15, input_text=""
+            )
+            for proc in (snap_blob, csv_blob, nojekyll_blob):
+                if proc.returncode != 0 or not proc.stdout.strip():
                     return {
                         **export_res,
                         "sync_status": "git_error",
                         "pushed": False,
-                        "detail": sanitize_public_text(ad.stderr or ad.stdout),
+                        "detail": sanitize_public_text(proc.stderr or proc.stdout),
                     }
+
+            index_sha = ""
+            if index_path.is_file():
+                idx_blob = _run_git(
+                    repo_root, ["hash-object", "-w", "--", str(index_path)], timeout_sec=15
+                )
+                if idx_blob.returncode != 0 or not idx_blob.stdout.strip():
+                    return {
+                        **export_res,
+                        "sync_status": "git_error",
+                        "pushed": False,
+                        "detail": sanitize_public_text(idx_blob.stderr or idx_blob.stdout),
+                    }
+                index_sha = idx_blob.stdout.strip()
+
+            data_tree_spec = (
+                f"100644 blob {csv_blob.stdout.strip()}\tfactors_meta.csv\n"
+                f"100644 blob {snap_blob.stdout.strip()}\tsnapshot.json\n"
+            )
+            data_tree = _run_git(repo_root, ["mktree"], timeout_sec=15, input_text=data_tree_spec)
+            if data_tree.returncode != 0 or not data_tree.stdout.strip():
+                return {
+                    **export_res,
+                    "sync_status": "git_error",
+                    "pushed": False,
+                    "detail": sanitize_public_text(data_tree.stderr or data_tree.stdout),
+                }
+
+            root_entries = [
+                f"100644 blob {nojekyll_blob.stdout.strip()}\t.nojekyll",
+                f"040000 tree {data_tree.stdout.strip()}\tdata",
+            ]
+            if index_sha:
+                root_entries.append(f"100644 blob {index_sha}\tindex.html")
+            root_tree = _run_git(
+                repo_root,
+                ["mktree"],
+                timeout_sec=15,
+                input_text="\n".join(root_entries) + "\n",
+            )
+            if root_tree.returncode != 0 or not root_tree.stdout.strip():
+                return {
+                    **export_res,
+                    "sync_status": "git_error",
+                    "pushed": False,
+                    "detail": sanitize_public_text(root_tree.stderr or root_tree.stdout),
+                }
 
             msg = (
                 f"Auto-update Pages snapshot ({export_res['factors_total']} factors, "
                 f"{export_res['articles_total']} articles)"
             )
-            cm = _run_git(
-                repo_root,
-                ["commit", "--only", "-m", msg, "--", *PAGES_SYNC_PATHS],
-                timeout_sec=20,
-            )
-            if cm.returncode != 0:
+            commit_args = ["commit-tree", root_tree.stdout.strip()]
+            if parent_sha:
+                commit_args.extend(["-p", parent_sha])
+            commit_args.extend(["-m", msg])
+            cm = _run_git(repo_root, commit_args, timeout_sec=20)
+            if cm.returncode != 0 or not cm.stdout.strip():
                 return {
                     **export_res,
                     "sync_status": "commit_failed",
                     "pushed": False,
                     "detail": sanitize_public_text(cm.stderr or cm.stdout),
                 }
+            commit_sha = cm.stdout.strip()
 
-            ps = _run_git(repo_root, ["push", remote, branch], timeout_sec=timeout_sec)
-            if ps.returncode != 0 and _local_proxy_available("127.0.0.1", 7897):
-                ps = _run_git(
-                    repo_root,
-                    [
-                        "-c",
-                        "http.proxy=http://127.0.0.1:7897",
-                        "-c",
-                        "https.proxy=http://127.0.0.1:7897",
-                        "push",
-                        remote,
-                        branch,
-                    ],
-                    timeout_sec=timeout_sec,
-                )
+            ps = _run_git_network(
+                repo_root,
+                ["push", remote, f"{commit_sha}:refs/heads/{branch}"],
+                timeout_sec=timeout_sec,
+            )
             if ps.returncode != 0:
                 return {
                     **export_res,
                     "sync_status": "push_failed",
                     "pushed": False,
+                    "branch": branch,
                     "detail": sanitize_public_text(ps.stderr or ps.stdout),
                 }
-            return {**export_res, "sync_status": "pushed", "pushed": True, "detail": "ok"}
+
+            _run_git(
+                repo_root,
+                ["update-ref", f"refs/remotes/{remote}/{branch}", commit_sha],
+                timeout_sec=10,
+            )
+            return {
+                **export_res,
+                "sync_status": "pushed",
+                "pushed": True,
+                "branch": branch,
+                "commit": commit_sha[:12],
+                "detail": "ok",
+            }
         except (subprocess.TimeoutExpired, OSError) as exc:
             return {
                 **export_res,
                 "sync_status": "push_failed",
                 "pushed": False,
+                "branch": branch,
                 "detail": sanitize_public_text(str(exc)),
             }
