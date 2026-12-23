@@ -12,3 +12,6 @@ runs/
 inbox/
 factorFormat/*
 !factorFormat/metadata_header.csv
+docs/data/snapshot.json
+docs/data/factors_meta.csv
+docs/.nojekyll

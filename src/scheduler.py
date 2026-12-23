@@ -310,7 +310,7 @@ class Scheduler:
                     self._last_pages_sig = sig
                 with suppress(OSError):
                     if status == "pushed":
-                        print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 已自动推送脱敏快照（{res.get('factors_total', 0)} 因子 / {res.get('articles_total', 0)} 文献）", flush=True)
+                        print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 已自动推送脱敏快照至 {res.get('branch', 'gh-pages')}（{res.get('factors_total', 0)} 因子 / {res.get('articles_total', 0)} 文献）", flush=True)
                     elif status not in ("pushed", "unchanged"):
                         detail = sanitize_public_text(str(res.get('detail', '')))[:120]
                         print(f"[{datetime.now():%H:%M:%S}] [Pages同步] 推送未完成（不影响挖掘）: {status} {detail}", flush=True)

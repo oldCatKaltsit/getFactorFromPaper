@@ -11,7 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.pages_snapshot import DEFAULT_REPO_URL, export_pages_snapshot, publish_pages_snapshot
+from src.pages_snapshot import (
+    DEFAULT_PAGES_BRANCH,
+    DEFAULT_REPO_URL,
+    export_pages_snapshot,
+    publish_pages_snapshot,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,10 +49,14 @@ def main(argv: list[str] | None = None) -> int:
         "--push",
         action="store_true",
         default=False,
-        help="Commit only docs/data/ snapshot files and push to remote",
+        help="Publish sanitized snapshot directly to dedicated Pages branch (default: gh-pages)",
     )
     parser.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
-    parser.add_argument("--branch", default="main", help="Git branch to push (default: main)")
+    parser.add_argument(
+        "--branch",
+        default=DEFAULT_PAGES_BRANCH,
+        help=f"Git branch to publish Pages snapshot (default: {DEFAULT_PAGES_BRANCH}; main/master forbidden)",
+    )
     args = parser.parse_args(argv)
 
     if args.push:
@@ -67,7 +76,13 @@ def main(argv: list[str] | None = None) -> int:
             write_nojekyll=not args.no_nojekyll,
         )
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if args.push and result.get("sync_status") in ("git_error", "commit_failed", "push_failed"):
+    if args.push and result.get("sync_status") in (
+        "git_error",
+        "commit_failed",
+        "push_failed",
+        "protected_branch",
+        "invalid_ref",
+    ):
         return 1
     return 0
 
