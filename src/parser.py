@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup
 
 from .db import sha256_bytes
 from .formula_ocr import PDF_LOCK, read_images
+from .odl_hybrid import refine_document_with_odl
 from .pdf_pipeline import (
     DEFAULT_PDF_PARSER_CONFIG, detect_problem_pages, load_layered_cache,
     run_slow_track_pages, save_layered_cache, write_cache_text,
@@ -52,9 +53,29 @@ def compact(s: str) -> str:
     return "".join(normalize(s).split())
 
 
+def _markdown_table_to_columns(quote: str) -> str:
+    """Convert Markdown pipe rows into double-space columns for table_pairs matching."""
+    out: list[str] = []
+    for raw_line in quote.splitlines():
+        line = raw_line.strip()
+        if "|" in line:
+            stripped = line.strip("|").strip()
+            if stripped and set(stripped) <= set("-:| \t"):
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            out.append("  ".join(cells))
+        else:
+            out.append(raw_line)
+    return "\n".join(out)
+
+
 def is_automatic_pair(quote: str, metric: str, value: str, factor_name: str | None = None) -> bool:
     if _bench_flow is not None:
-        return bool(_bench_flow.is_automatic_pair(quote, metric, value, factor_name))
+        if bool(_bench_flow.is_automatic_pair(quote, metric, value, factor_name)):
+            return True
+        if "|" in quote:
+            return bool(_bench_flow.is_automatic_pair(_markdown_table_to_columns(quote), metric, value, factor_name))
+        return False
     # Fallback minimal check if benchmark/flow.py is unavailable
     return compact(metric).lower() in compact(quote).lower() and compact(value) in compact(quote)
 
@@ -115,6 +136,9 @@ class ParsedDocument:
     garbled_pages: list[int] = field(default_factory=list)
     slow_pages: dict[int, str] = field(default_factory=dict)
     tables: dict[int, list[str]] = field(default_factory=dict)
+    odl_pages: list[int] = field(default_factory=list)
+    odl_formulas: dict[int, list[str]] = field(default_factory=dict)
+    odl_tables: dict[int, list[str]] = field(default_factory=dict)
 
     @property
     def page_count(self) -> int:
@@ -252,6 +276,22 @@ def parse_document(
             ):
                 doc.ocr_needed = False
                 break
+    if cfg.get("odl_hybrid_enabled") and not doc.ocr_needed:
+        odl_res = refine_document_with_odl(
+            raw=raw,
+            sha256=sha,
+            pages=pages,
+            garbled_pages=doc.garbled_pages,
+            ocr_pages=doc.ocr_pages,
+            cache_dir=cache_dir,
+            cfg=cfg,
+        )
+        if not odl_res.get("degraded"):
+            doc.odl_pages = list(odl_res.get("pages") or [])
+            doc.odl_formulas = dict(odl_res.get("formulas") or {})
+            doc.odl_tables = dict(odl_res.get("tables") or {})
+            if doc.odl_formulas or doc.odl_tables:
+                doc.parse_engine = "odl_hybrid"
     return doc
 
 
@@ -357,6 +397,8 @@ def select_high_signal_pages(
     scored.sort(key=lambda item: (-item[0], item[1]))
 
     chosen_nums = sorted([idx for sc, idx in scored[:max_pages] if sc > 0] or [1])
+    if doc.odl_formulas or doc.odl_tables:
+        return _merge_odl_hybrid_pages(doc, pages, chosen_nums, max_pages=max_pages, max_chars=max_chars)
     parts: list[str] = []
     used_chars = 0
     final_pages: list[int] = []
@@ -391,3 +433,75 @@ def select_high_signal_pages(
         final_pages.append(pg_no)
 
     return sorted(set(final_pages)), "".join(parts).strip()
+
+
+def _merge_odl_hybrid_pages(
+    doc: ParsedDocument,
+    pages: list[str],
+    native_selected: list[int],
+    *,
+    max_pages: int,
+    max_chars: int,
+) -> tuple[list[int], str]:
+    """Merge ODL-refined LaTeX formulas & Markdown tables with native page context.
+
+    Follows the benchmarked priority budget (50% formulas, up to 62.5% formulas+tables,
+    remaining budget distributed across selected pages around equation/table anchors).
+    """
+    refined = [p for p in doc.odl_pages if 1 <= p <= doc.page_count]
+    if not refined:
+        refined = sorted(set(doc.odl_formulas) | set(doc.odl_tables))
+    order = list(dict.fromkeys(refined + native_selected))[:max_pages]
+    if not order:
+        order = native_selected[:max_pages] or [1]
+
+    formula_limit = max(0, int(max_chars * 0.50))
+    table_limit = max(0, int(max_chars * 0.625))
+    parts: list[str] = []
+    used = 0
+    final_pages: list[int] = []
+
+    def _add(chunk: str, limit: int, page: int) -> bool:
+        nonlocal used
+        if used + len(chunk) <= limit:
+            parts.append(chunk)
+            used += len(chunk)
+            final_pages.append(page)
+            return True
+        return False
+
+    formula_pages = list(dict.fromkeys(refined + sorted(doc.odl_formulas)))
+    for page in formula_pages:
+        for formula in doc.odl_formulas.get(page, []):
+            _add(f"\n[Page {page}] Formula\n$$\n{formula}\n$$\n", formula_limit, page)
+
+    table_pages = list(dict.fromkeys(refined + sorted(doc.odl_tables)))
+    for page in table_pages:
+        if used >= table_limit:
+            break
+        for table in doc.odl_tables.get(page, []):
+            if used >= table_limit:
+                break
+            body = table[:1800]
+            if len(table) > 1800:
+                body = body.rsplit("\n", 1)[0] + "\n[...]"
+            _add(f"\n[Page {page}] Table\n{body}\n", table_limit, page)
+
+    for idx, page in enumerate(order):
+        raw = pages[page - 1] or doc.ocr_pages.get(page, "")
+        if not raw:
+            continue
+        section = f"\n===== [Page {page} / {doc.page_count}] =====\n"
+        room = (max_chars - used) // (len(order) - idx)
+        if room <= len(section):
+            continue
+        if len(raw) + len(section) > room:
+            avail = room - len(section) - 12
+            if avail <= 0:
+                continue
+            pos = next((i for i in (raw.find("="), raw.lower().find("table ")) if i >= 0), 0)
+            start = max(0, min(len(raw) - avail, pos - room // 3))
+            raw = ("[...] " if start else "") + raw[start:start + avail] + " [...]"
+        _add(section + raw, max_chars, page)
+
+    return sorted(set(final_pages or order)), "".join(parts).strip()

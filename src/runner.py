@@ -178,9 +178,13 @@ def _screen_document(store, article, doc):
     source_kind = str(article.get("source_kind") or "")
     if source_kind not in _BODY_FILTER_SOURCES:
         return None
-    # Recovered PDF text and tables are stored separately from the fast text layer.
+    # Recovered PDF text, tables, and ODL hybrid enrichments are stored separately from fast text.
     extra = list(getattr(doc, "slow_pages", {}).values())
     for tables in getattr(doc, "tables", {}).values():
+        extra.extend(tables)
+    for formulas in getattr(doc, "odl_formulas", {}).values():
+        extra.extend(formulas)
+    for tables in getattr(doc, "odl_tables", {}).values():
         extra.extend(tables)
     body = "\n".join([*doc.pages, *extra])
     decision = classify_article_body(body, title=str(article.get("title") or ""), source_kind=source_kind)

@@ -74,7 +74,16 @@
     "mineru_python": "",
     "docling_enabled": true,
     "slow_track_max_pages": 6,
-    "garbled_threshold": 0.18
+    "garbled_threshold": 0.18,
+    "odl_hybrid_enabled": false,
+    "odl_hybrid_url": "http://127.0.0.1:5002",
+    "odl_hybrid_backend": "docling-fast",
+    "odl_hybrid_mode": "full",
+    "odl_max_formula_pages": 3,
+    "odl_max_table_pages": 1,
+    "odl_timeout_sec": 600,
+    "odl_max_concurrency": 1,
+    "odl_java_opts": "-Xmx1024m -XX:ActiveProcessorCount=4"
   },
   "scheduler": {
     "domestic_ratio": 0.9,

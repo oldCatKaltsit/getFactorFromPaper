@@ -23,6 +23,15 @@ DEFAULT_PDF_PARSER_CONFIG = {
     "docling_enabled": True,
     "slow_track_max_pages": 6,
     "garbled_threshold": 0.18,
+    "odl_hybrid_enabled": False,
+    "odl_hybrid_url": "http://127.0.0.1:5002",
+    "odl_hybrid_backend": "docling-fast",
+    "odl_hybrid_mode": "full",
+    "odl_max_formula_pages": 3,
+    "odl_max_table_pages": 1,
+    "odl_timeout_sec": 600,
+    "odl_max_concurrency": 1,
+    "odl_java_opts": "-Xmx1024m -XX:ActiveProcessorCount=4",
 }
 _NOISE_RE = re.compile(r"[\ufffd\ue000-\uf8ff\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\(cid:\d+\)", re.I)
 _CACHE_LOCK = threading.RLock()
