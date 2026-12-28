@@ -16,6 +16,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 
+from . import PACKAGE_ROOT
 from .article_filter import classify_article_metadata, is_abstract_only_record
 from .db import sha256_bytes, sha256_text
 
@@ -33,6 +34,8 @@ CN_TOP_JOURNAL_ISSNS: tuple[str, ...] = (
 )
 
 _WORKS = "https://api.openalex.org/works"
+CN_SUBFIELDS = "primary_topic.subfield.id:subfields/2003|subfields/2002|subfields/1702"
+LAB_PRIORITY = 2.2
 _FIELDS = ("id,doi,title,publication_date,abstract_inverted_index,open_access,"
            "primary_location,best_oa_location,locations,authorships,referenced_works")
 _FINANCE = re.compile(
@@ -46,7 +49,7 @@ _FINANCE = re.compile(
     r"equity (?:return|returns|premium|premia|factor)|expected (?:stock |equity )?returns?|"
     r"return predictability|idiosyncratic volatility|earnings surprise|"
     r"fama[- ](?:french|macbeth)|asset pricing|quantitative (?:investing|investment|trading)|"
-    r"sharpe ratio)\b",
+    r"sharpe ratio|etfs?|exchange[- ]traded funds?)\b",
     re.I,
 )
 _NOISE = re.compile(
@@ -59,6 +62,8 @@ _NOISE = re.compile(
     r"digital transformation|sme development|corporate governance|rural|agriculture|supply chain|"
     r"clinical|patients?|disease|medical|biology|genetic|genome|protein|cancer|cells?|"
     r"geograph\w*|materials?|soil|forest|fish stocks?|livestock|biodiversity|"
+    r"high[- ]frequency|algorithmic trading|limit order book|market microstructure|"
+    r"高频|微结构|做市|"
     r"benchmark for|fineval|mm-fineval)\b",
     re.I,
 )
@@ -311,7 +316,8 @@ def upgrade_unverified_articles(store, download_dir: Path, *, limit: int = 8,
     return result
 
 
-def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = False):
+def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = False,
+               priority_weight: float | None = None):
     wid = _work_id(item.get("id"))
     title = (item.get("title") or "").strip()
     abstract = reconstruct_abstract(item.get("abstract_inverted_index"))
@@ -353,37 +359,77 @@ def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = F
         url=url, local_path=str(path), sha256=sha256_bytes(raw), status=status,
         region="cn" if domestic else "overseas",
         source_type="cn_academic" if domestic else "academic_paper",
-        priority_weight=1.6 if domestic else 0.6,
+        priority_weight=priority_weight if priority_weight is not None else (1.6 if domestic else 0.6),
     )
     return category if added else "duplicate"
 
 
+def load_cn_academic_labs(labs_path: Path | None = None) -> list[dict[str, Any]]:
+    path = labs_path or PACKAGE_ROOT / "registry" / "cn_academic_labs.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    labs = data.get("labs") if isinstance(data, dict) else data
+    if not isinstance(labs, list):
+        return []
+    return [lab for lab in labs if isinstance(lab, dict)
+            and re.fullmatch(r"A[0-9]+", str(lab.get("author_id", "")))]
+
+
+def ingest_cn_lab_watchlist(store, download_dir: Path, *, lab: dict[str, Any] | None = None,
+                            labs_path: Path | None = None, page: int = 1, per_page: int = 15,
+                            download_pdf: bool = True, require_pdf: bool = False,
+                            on_progress=None) -> dict[str, Any]:
+    if lab is None:
+        labs = load_cn_academic_labs(labs_path)
+        if not labs:
+            return dict(received=0, usable=0, added=0, downloaded_pdf=0, abstract_only=0,
+                        skipped=0, skipped_no_pdf=0, page=page, keyword="", author_id="")
+        lab = labs[0]
+    return ingest_cn_academic(store, download_dir, lab=lab, page=page, per_page=per_page,
+                              download_pdf=download_pdf, require_pdf=require_pdf, on_progress=on_progress)
+
+
 def ingest_cn_academic(store, download_dir: Path, *, keyword: str = "", page: int = 1,
                        per_page: int = 20, journal_mode: bool = False, download_pdf: bool = True,
-                       require_pdf: bool = False, on_progress=None) -> dict[str, Any]:
-    scope = "authorships.institutions.country_code:CN"
-    search = keyword
-    if journal_mode:
-        scope = "primary_location.source.issn:" + "|".join(CN_TOP_JOURNAL_ISSNS)
-        search = keyword or "factor OR 因子 OR 股票 OR 收益 OR 量化"
-    filt = scope + ",has_abstract:true"
+                       require_pdf: bool = False, on_progress=None,
+                       lab: dict[str, Any] | None = None) -> dict[str, Any]:
+    weight = None
+    if lab is not None:
+        author_id = str(lab.get("author_id", ""))
+        if not re.fullmatch(r"A[0-9]+", author_id):
+            raise ValueError("Invalid OpenAlex author ID")
+        filt = f"authorships.author.id:{author_id},has_abstract:true"
+        weight = max(2.0, float(lab.get("priority_weight", LAB_PRIORITY)))
+    else:
+        scope = "authorships.institutions.country_code:CN"
+        search = keyword
+        if journal_mode:
+            scope = "primary_location.source.issn:" + "|".join(CN_TOP_JOURNAL_ISSNS)
+            search = keyword or "factor OR 因子 OR 股票 OR 收益 OR 量化"
+            filt = f"{scope},has_abstract:true"
+        else:
+            filt = f"{scope},has_abstract:true,{CN_SUBFIELDS}"
+        if search:
+            filt += ",title_and_abstract.search:" + search
     if require_pdf and download_pdf:
         filt += ",open_access.is_oa:true"
     params = {"filter": filt, "sort": "publication_date:desc",
               "page": page, "per-page": per_page}
-    if search:
-        params["search"] = search
     if on_progress:
         on_progress()
     items = _query(**params)["results"]
     result = dict(received=len(items), usable=0, added=0, downloaded_pdf=0, abstract_only=0,
                   skipped=0, skipped_no_pdf=0, page=page, keyword=keyword)
+    if lab is not None:
+        result["author_id"] = author_id
     kind = "cn_journal" if journal_mode else "cn_openalex"
     for item in items:
         if on_progress:
             on_progress()
         category = _save_work(store, Path(download_dir), item, kind, download_pdf,
-                              require_pdf=require_pdf)
+                              require_pdf=require_pdf, priority_weight=weight)
         if category != "irrelevant":
             result["usable"] += 1
         if category == "no_pdf":

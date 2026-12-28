@@ -16,7 +16,7 @@ from urllib.parse import quote, urlsplit
 from bs4 import BeautifulSoup
 
 from .article_filter import classify_article_body, classify_article_metadata
-from .source_policy import article_fields
+from .source_policy import ETF_TOPIC, HUANIAN, article_fields, report_broker_tier
 from .db import sha256_bytes
 
 INDEX = "https://raw.githubusercontent.com/manymore13/report/main/eastmoney/week.md"
@@ -46,7 +46,7 @@ def refresh(store, folder, cfg):
     if not rows and "研报名称" not in text:
         raise ValueError("Unrecognized report index")
     matches = [row for row in rows if _matches(row[0], cfg)]
-    matches.sort(key=lambda row: not re.search(r"金融工程|私募|选股|中低频|多因子", row[0]))
+    matches.sort(key=lambda row: _report_priority(row[4], row[0]), reverse=True)
     leads = [row for row in rows if row not in matches and
              re.search(r"高股息|估值|景气度|高频|轮动|量化|因子|超额收益|动量|均值回归|拥挤度|行业配置|基本面|中低频|周频|月频|量价|私募|指数增强|选股", row[0])]
     table = io.StringIO()
@@ -92,16 +92,17 @@ _TOPICS = re.compile(
     r"中低频|量化|策略|金工|金融工程|多因子|因子构建|因子挖掘|因子|选股|机器学习选股|"
     r"量价|动量|反转|波动率|流动性|换手率|行业轮动|风格轮动|轮动|红利|高股息|"
     r"估值|景气|风格|指数增强|指增|基本面量化|基本面|配置|大类资产|择时|CTA|"
-    r"超额收益|均值回归|拥挤度|ETF组合", re.I)
+    r"超额收益|均值回归|拥挤度|ETF组合|" + ETF_TOPIC.pattern, re.I)
 _NOISE = re.compile(
     r"养殖|生猪|猪价|饲料|临床|创新药|药品审批|疫苗|商品期货|原油价格|煤价|钢价|"
     r"美股市场速览|美股周观点|美股策略|海外市场周报|市场日报|早盘|午盘|收评|盘前|"
     r"债市|国债|利率债|信用债|可转债周报|外汇|汇率|黄金周报|原油|美联储|非农|"
     r"CPI数据|PPI数据|宏观周报|流动性周报|央行维护|降准|降息",
     re.I)
-_QUANT = re.compile(
+_QUANT_CORE = re.compile(
     r"金融工程|金工|量化(?!宽松)|多因子|选股|机器学习选股|量价|动量因子|动量策略|反转因子|反转策略|波动率因子|流动性因子|非流动性|"
     r"换手率|行业轮动|指增|指数增强|基本面量化|因子构建|因子挖掘|(?<!影响)因子|超额收益|CTA", re.I)
+_QUANT = re.compile(_QUANT_CORE.pattern + "|" + ETF_TOPIC.pattern, re.I)
 _PDF_URL = re.compile(r"https://pdf\.dfcfw\.com/pdf/H3_(AP\d+)_\d+\.pdf")
 _SINA_ROOT = "https://stock.finance.sina.com.cn/stock/go.php/"
 _SINA_LINK = re.compile(r"(?:^|/)vReport_Show/kind/strategy/rptid/(\d+)/index\.phtml(?:[?#]|$)")
@@ -200,10 +201,29 @@ def _report_read(url, limit=5_000_000):
     )
 
 
-def _matches(title, cfg):
-    if not classify_article_metadata(title, source_kind="broker_research").keep:
+def _report_priority(org: str, title: str) -> tuple[int, bool]:
+    tier, _ = report_broker_tier(org, title)
+    return {"tier1": 2, "tier2": 1}.get(tier, 0), bool(_QUANT.search(title))
+
+
+def matches_cn_metadata(title: str, source_kind: str) -> bool:
+    """Admit dedicated ETF and 华年 studies without requiring a separate factor keyword."""
+    etf = ETF_TOPIC.search(title)
+    if etf and re.search(r"高频|微结构|做市|招聘|行情播报|快讯|追踪|速览|high[- ]frequency|microstructure|\btick\b", title, re.I):
         return False
-    if _NOISE.search(title) and not _QUANT.search(title):
+    # The general filter treats ETF资金 as news. Keep all its other exclusion signals.
+    subject = re.sub(r"ETF资金流(?!向|入|出|跟踪)", "ETF", title, flags=re.I) if etf else title
+    decision = classify_article_metadata(subject, source_kind=source_kind)
+    if decision.keep:
+        return True
+    huanian = source_kind == "cn_industry" and HUANIAN.search(title)
+    return bool((etf or huanian) and not decision.matched_signals and not _NOISE.search(title))
+
+
+def _matches(title, cfg):
+    if not matches_cn_metadata(title, "broker_research"):
+        return False
+    if _NOISE.search(title) and not _QUANT_CORE.search(title):
         return False
     keywords = cfg.get("report_keywords") or []
     return bool(_TOPICS.search(title)) or any(k and k in title for k in keywords)
@@ -216,7 +236,8 @@ def _archive_report(store, folder, aid, code, kind, title, org, date, url, raw, 
     return store.upsert_article(
         aid, code, kind, title, institution=org, authors=authors, published=date, url=url,
         local_path=str(path), sha256=sha256_bytes(raw), status="READY",
-        region="cn", source_type="broker_research", priority_weight=3.5)
+        region="cn", source_type="broker_research",
+        priority_weight=article_fields(kind, title, org, url)["priority_weight"])
 
 
 def _eastmoney_pdf(row, qtype):
@@ -252,7 +273,7 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
         on_progress()
     rows = json.loads(_report_read(url))["data"] or []
     matches = [row for row in rows if _matches(row.get("title") or "", cfg)]
-    matches.sort(key=lambda row: not bool(_QUANT.search(row.get("title") or "")))
+    matches.sort(key=lambda row: _report_priority(row.get("orgSName") or "", row["title"]), reverse=True)
     result = dict(received=len(rows), matched=len(matches), added=0, skipped=0,
                   failed=0, page=page, qtype=qtype)
     attempts = 0
@@ -335,6 +356,7 @@ def ingest_sina_reports(store, folder: Path, cfg: dict[str, Any], *, page: int =
     url = _SINA_ROOT + f"vReport_List/kind/strategy/index.phtml?p={page}"
     rows = list(_sina_rows(_report_read(url)))
     matches = [row for row in rows if _matches(row[1], cfg)]
+    matches.sort(key=lambda row: _report_priority(row[2], row[1]), reverse=True)
     result = dict(received=len(rows), matched=len(matches), added=0, skipped=0, failed=0, page=page)
     attempts = 0
     for code, title, org, date, url in matches:

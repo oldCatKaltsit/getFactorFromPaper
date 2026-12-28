@@ -1,0 +1,30 @@
+{
+  "boost": {"tier1": 0.8, "tier2": 0.4},
+  "tier1": [
+    {"name": "兴业证券", "analyst": "郑兆磊", "aliases": ["兴业"]},
+    {"name": "长江证券", "analyst": "刘胜利", "aliases": ["长江"]},
+    {"name": "申万宏源", "analyst": "邓虎", "aliases": ["申万宏源证券", "申万"]},
+    {"name": "国信证券", "analyst": "张欣慰", "aliases": ["国信"]},
+    {"name": "招商证券", "analyst": "任瞳", "aliases": ["招商"]},
+    {"name": "国盛证券", "analyst": "刘富兵", "aliases": ["国盛"]}
+  ],
+  "tier2": [
+    {"name": "广发证券", "analyst": "安宁宁", "aliases": ["广发"]},
+    {"name": "华泰证券", "aliases": ["华泰"]},
+    {"name": "开源证券", "analyst": "魏建榕", "aliases": ["开源"]},
+    {"name": "中信建投", "aliases": ["中信建投证券"]},
+    {"name": "国泰海通", "aliases": ["国泰君安", "国泰君安证券", "海通证券", "海通"]},
+    {"name": "天风证券", "aliases": ["天风"]},
+    {"name": "中金公司", "aliases": ["中金", "中国国际金融"]}
+  ],
+  "huanian_positioning": {
+    "institution": "上海华年私募",
+    "style": "中低频量化选股，非高频",
+    "factor_mix": "量价约 70% + 基本面约 30%",
+    "strategies": ["中证500指数增强", "中证1000指数增强", "中证A500指数增强", "量化多头", "市场中性"]
+  },
+  "etf_keywords": [
+    "ETF轮动", "行业ETF", "主题ETF", "宽基ETF", "Smart Beta", "ETF资金流",
+    "ETF申赎", "折溢价", "ETF择时", "大类资产配置", "中证A500", "A500"
+  ]
+}

@@ -231,7 +231,7 @@ class Scheduler:
             'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
             'daily_rmb', 'daily_tokens', 'domestic_ratio', 'cn_sources_enabled',
             'academic_weight', 'cn_academic_enabled', 'sina_reports_enabled',
-            'cn_academic_require_pdf', 'cn_arxiv_enabled',
+            'cn_academic_require_pdf', 'cn_lab_watchlist_enabled', 'cn_arxiv_enabled',
             'eastmoney_api_enabled', 'strict_evidence', 'overseas_burst_cap', 'cn_max_per_site',
             'pages_auto_push', 'pages_push_interval_min',
         ):
@@ -405,6 +405,7 @@ class Scheduler:
             "eastmoney": "东财研报周索引", "eastmoney_api": "东财金工策略研报",
             "eastmoney_api_2": "东财行业量化研报", "cn_arxiv": "arXiv 中国市场研究",
             "sina_reports": "新浪财经公开研报", "cn_journal": "国内金融核心期刊",
+            "cn_lab_watchlist": "国内高校持续研究课题组",
             "cn_snowball": "文献引用雪球追踪", "catalog": "检索文献目录",
             "latest": "arXiv 最新论文", "history": "arXiv 历史论文",
             "arxiv": "arXiv 全文检索", "unverified": "补全待核验论文全文",
@@ -626,6 +627,17 @@ class Scheduler:
                 ), f"{kw} · 第 {page} 页", agent_id=agent,
             )
 
+        def _run_lab(labs, agent=None):
+            with self._lock:
+                idx = int(s.get('cn_lab_idx', 0)) % len(labs)
+                lab = labs[idx]
+                s['cn_lab_idx'] = (idx + 1) % len(labs)
+            detail = f"{lab.get('institution_name', '')} · {lab.get('author_name') or lab['author_id']}"
+            return self._scout_step('cn_lab_watchlist', lambda: cn_academic.ingest_cn_lab_watchlist(
+                self.store, downloads / 'cn_academic', lab=lab,
+                require_pdf=bool(cfg.get('cn_academic_require_pdf', True)),
+                on_progress=self.progress), detail, agent_id=agent or 'scout-cn_lab_watchlist')
+
         def _run_snowball(agent=None):
             from .cn_academic import ingest_citation_snowball
             self._scout_step('cn_snowball', lambda: ingest_citation_snowball(
@@ -736,6 +748,10 @@ class Scheduler:
                     tasks[name] = partial(_run_academic, name, agent=agent, journal=False)
                 if streaming or 'scout-cn_journal' in ids:
                     tasks['cn_journal'] = partial(_run_academic, 'cn_journal', agent='scout-cn_journal', journal=True)
+                if cfg.get('cn_lab_watchlist_enabled', True):
+                    labs = cn_academic.load_cn_academic_labs()
+                    if labs:
+                        tasks['cn_lab_watchlist'] = partial(_run_lab, labs)
             if now >= s.get('next_snowball', 0):
                 tasks['cn_snowball'] = _run_snowball
         if count and ((streaming and keys) or (not streaming and now >= s.get('rate_limited_until', 0))):
@@ -793,7 +809,7 @@ class Scheduler:
 
     def _claim_next_scout_shard(self, slot_id: str, tasks, counts, limits, due, elastic_limits=None):
         names = list(tasks)
-        openalex = ('cn_academic', 'cn_journal', 'cn_snowball')
+        openalex = ('cn_academic', 'cn_journal', 'cn_snowball', 'cn_lab_watchlist')
         now = time.time()
         passes = (limits,) if not elastic_limits else (limits, elastic_limits)
         with self._lock:

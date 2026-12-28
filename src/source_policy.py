@@ -1,6 +1,10 @@
 """Deterministic source ranking and pre-validation factor review."""
+import json
 import re
+from functools import lru_cache
 from typing import Any
+
+from . import REGISTRY_DIR
 
 REGION_CN = "cn"
 REGION_OVERSEAS = "overseas"
@@ -9,10 +13,55 @@ SOURCE_TYPE_WEIGHTS = {
     "cn_academic": 1.6, "academic_paper": 0.6, "conference": 0.3,
 }
 KEY_INSTITUTIONS = ("私募排排网", "好买基金", "华年私募")
-BROKER_CHANNELS = {"eastmoney_report", "sina_report", "inbox_eastmoney", "inbox_fxbaogao", "inbox_hibor",
+BROKER_CHANNELS = {"broker_research", "eastmoney_report", "sina_report", "inbox_eastmoney", "inbox_fxbaogao", "inbox_hibor",
                    "inbox_yanbaocool", "inbox_robo", "inbox_wind", "inbox_ths", "inbox_cninfo"}
 CN_ACADEMIC_CHANNELS = {"cn_openalex", "cn_journal", "cn_arxiv"}
 LOW_FREQ = ("日频", "周频", "月频", "季频")
+HUANIAN = re.compile(r"华年(?:私募|投资|基金)")
+_BROKER_TAGS = {"tier1": "新财富Tier1金工", "tier2": "头部Tier2金工"}
+
+
+@lru_cache(maxsize=1)
+def _load_top_brokers() -> tuple[list[tuple[re.Pattern[str], str, float]], list[tuple[re.Pattern[str], str, float]], str]:
+    """Compile the optional registry once for both ingestion and classification."""
+    try:
+        config = json.loads((REGISTRY_DIR / "top_brokers.json").read_text(encoding="utf-8"))
+        org_tiers = []
+        title_tiers = []
+        for tier in _BROKER_TAGS:
+            names = [name for row in config[tier] for name in (row["name"], *row["aliases"]) if name]
+            # Short aliases like 开源 and 招商 also occur in unrelated titles and bank names.
+            org_patterns = [re.escape(name) if len(name) > 2 else
+                            rf"(?<!\w){re.escape(name)}(?=$|\W|证券|金工|金融工程|研究所)" for name in names]
+            title_patterns = [re.escape(name) if len(name) > 2 else
+                              rf"(?<!\w){re.escape(name)}(?=证券|金工|金融工程|研究所)" for name in names]
+            if org_patterns:
+                org_tiers.append((re.compile("|".join(org_patterns)), tier, float(config["boost"][tier])))
+                title_tiers.append((re.compile("|".join(title_patterns)), tier, float(config["boost"][tier])))
+        keywords = [re.escape(k).replace(r"\ ", r"\s*") for k in config["etf_keywords"] if k]
+        return org_tiers, title_tiers, "|".join(keywords) or r"(?!)"
+    except (OSError, ValueError, TypeError, KeyError):
+        return [], [], r"(?!)"
+
+
+ETF_TOPIC = re.compile(_load_top_brokers()[2], re.I)
+
+
+def lookup_broker_tier(institution: str) -> tuple[str | None, float]:
+    for pattern, tier, boost in _load_top_brokers()[0]:
+        if pattern.search(institution or ""):
+            return tier, boost
+    return None, 0.0
+
+
+def report_broker_tier(institution: str, title: str) -> tuple[str | None, float]:
+    tier, boost = lookup_broker_tier(institution)
+    if tier:
+        return tier, boost
+    for pattern, t_tier, t_boost in _load_top_brokers()[1]:
+        if pattern.search(title or ""):
+            return t_tier, t_boost
+    return None, 0.0
 
 
 def is_cn_china_arxiv(title: str = "", institution: str = "", summary: str = "", authors: str = "") -> bool:
@@ -60,7 +109,7 @@ def classify_article_source(source_kind: str, title: str = "", institution: str 
     elif foreign or re.search(r"大学|高校|学位论文|学术论文|university|学院论文", text):
         category = "cn_academic" if (cn and not foreign) else "academic_paper"
     elif cn and (re.search(r"simuwang|华年|huanian|私募排排网|私募", origin)
-                 or re.search(r"华年私募|私募排排网|私募研报", title)):
+                 or HUANIAN.search(title) or re.search(r"私募排排网|私募研报", title)):
         category = "private_fund"
     elif cn and re.search(r"好买|howbuy", origin):
         category = "industry_quant"
@@ -73,8 +122,16 @@ def classify_article_source(source_kind: str, title: str = "", institution: str 
     weight = SOURCE_TYPE_WEIGHTS[category]
     if category == "conference" and cn:
         weight = 0.7
+    if category == "broker_research":
+        tier, boost = report_broker_tier(institution, title)
+        if tier:
+            weight += boost
+            tags.append(_BROKER_TAGS[tier])
     if cn and category not in {"conference", "academic_paper"}:
-        if re.search(r"中低频|多因子|量价|选股|基本面|行业轮动|超额收益|月频|周频|日频|a股|a[- ]share|csi\s*(300|500|1000)|沪深300|中证500|中证1000|私募", title):
+        if ETF_TOPIC.search(title) or re.search(
+            r"中低频|多因子|量价|选股|基本面|行业轮动|超额收益|月频|周频|日频|a股|a[- ]share|"
+            r"csi\s*(300|500|1000)|沪深300|中证500|中证1000|私募|指数增强|量化多头|市场中性", title
+        ):
             weight += 0.2 if category == "cn_academic" else 0.5
             tags.append("中低频实务")
         if key and not cn_arxiv:
