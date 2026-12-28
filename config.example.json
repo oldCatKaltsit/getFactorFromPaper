@@ -86,7 +86,7 @@
     "odl_java_opts": "-Xmx1024m -XX:ActiveProcessorCount=4"
   },
   "scheduler": {
-    "domestic_ratio": 0.9,
+    "domestic_ratio": 1.0,
     "cn_sources_enabled": true,
     "cn_academic_enabled": true,
     "cn_academic_require_pdf": true,

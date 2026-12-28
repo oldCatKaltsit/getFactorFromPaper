@@ -77,6 +77,7 @@ class ScheduledTests(unittest.TestCase):
     @patch("src.scheduler.ingest_crossref", return_value={"added":0})
     @patch("src.scheduler.ingest_arxiv", return_value={"received":50})
     def test_restart_and_pagination(self, search, other, sleep):
+        self.options["domestic_ratio"] = 0.9
         self.job.offline = False
         self.cfg["ingest"]["arxiv_keywords"] = ["alpha"]
         self.job.cycle(1)
@@ -91,6 +92,7 @@ class ScheduledTests(unittest.TestCase):
     @patch("src.scheduler.ingest_crossref", return_value={"added":0})
     @patch("src.scheduler.ingest_arxiv", side_effect=HTTPError("x",429,"",{},None))
     def test_rate_limit_does_not_block_inbox(self, search, other):
+        self.options["domestic_ratio"] = 0.9
         self.job.offline = False
         self.paper()
         result = self.job.cycle(1)

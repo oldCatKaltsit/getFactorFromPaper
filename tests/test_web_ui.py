@@ -442,7 +442,7 @@ class TestWebConsole(unittest.TestCase):
         code_s, raw_s = self._req("/api/status")
         self.assertEqual(code_s, 200)
         st = json.loads(raw_s)
-        self.assertAlmostEqual(st["target_domestic_ratio"], 0.9)
+        self.assertAlmostEqual(st["target_domestic_ratio"], 1.0)
         self.assertEqual(st["region_stats"]["all"]["cn"], 1)
         self.assertEqual(st["region_stats"]["all"]["overseas"], 2)
         self.assertEqual(st["region_stats"]["today"]["cn"], 1)

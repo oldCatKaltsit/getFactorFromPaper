@@ -167,7 +167,10 @@ class Scheduler:
         self._region_refresh = 0.0
         self._today = {}
         self._search_settings = None
-        self.overseas_gate: dict = {"allow_overseas": True, "allowed_overseas": 2, "today_cn": 0, "today_overseas": 0, "reason": ""}
+        ratio = float(settings.get('domestic_ratio', 0.9))
+        self.overseas_gate = evaluate_overseas_gate(0, 0, 1.0 if ratio >= 0.99 else ratio,
+                                                    burst_cap=int(settings.get('overseas_burst_cap', 2)))
+        self.overseas_gate['starvation_relief'] = False
         self._last_pages_push = 0.0
         self._last_pages_sig: tuple[int, int] | None = None
         self._pages_push_thread: threading.Thread | None = None
@@ -482,6 +485,7 @@ class Scheduler:
         s = self.state
         now = time.time()
         ratio = float(cfg.get('domestic_ratio', 0.9))
+        domestic_only = ratio >= 0.99
         ids = build_scout_ids(self._effective_scouts, ratio)
         downloads = self.folder / 'downloads'
         local = 'scout-local' if 'scout-local' in ids else ids[0]
@@ -494,7 +498,7 @@ class Scheduler:
 
         def _run_local(agent=local):
             self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id=agent)
-            if (not streaming and not self.offline and ratio < 0.99
+            if (not streaming and not self.offline and not domestic_only
                     and self.overseas_gate['allow_overseas'] and now >= s.get('next_bib', 0)):
                 if not self._scout_step('scholar_bib', lambda: ingest_bibtex(
                         self.store, downloads / 'crossref', self.inbox), agent_id=local):
@@ -502,20 +506,20 @@ class Scheduler:
                         s['next_bib'] = time.time() + self.retry_after
 
         tasks = {'inbox': _run_local}
-        if self.offline or pending >= cfg['max_backlog'] or (not refill and now < s.get('next_search', 0)):
-            return tasks
-
-        if not streaming or now >= self._region_refresh:
+        local_only = self.offline or pending >= cfg['max_backlog'] or (not refill and now < s.get('next_search', 0))
+        if not local_only and (not streaming or now >= self._region_refresh):
             self._today = self.store.region_stats()['today']
             self._region_refresh = now + 1.0
         today = self._today
-        gate = evaluate_overseas_gate(today['cn'], today['overseas'], 1.0 if ratio >= 0.99 else ratio,
+        gate = evaluate_overseas_gate(today.get('cn', 0), today.get('overseas', 0), 1.0 if domestic_only else ratio,
                                       burst_cap=int(cfg.get('overseas_burst_cap', 2)))
         with self._lock:
-            if streaming:
-                relief = pending < 20 or (pending < 40 and self.overseas_gate.get('starvation_relief', False))
-                gate['starvation_relief'] = ratio < 0.99 and not gate['allow_overseas'] and relief
+            relief = pending < 20 or (pending < 40 and self.overseas_gate.get('starvation_relief', False))
+            gate['starvation_relief'] = (streaming and not local_only and not domestic_only
+                                         and not gate['allow_overseas'] and relief)
             self.overseas_gate = gate
+        if local_only:
+            return tasks
 
         def due(key):
             return refill or now >= s.get(key, 0)
@@ -627,7 +631,7 @@ class Scheduler:
             self._scout_step('cn_snowball', lambda: ingest_citation_snowball(
                 self.store, downloads / 'cn_academic', max_refs=5,
                 require_pdf=bool(cfg.get('cn_academic_require_pdf', True)),
-                on_progress=self.progress),
+                on_progress=self.progress, domestic_only=domestic_only),
                 "高价值种子 1 层引用扩展", agent_id=agent or ('scout-snowball' if 'scout-snowball' in ids else academic[-1]))
             with self._lock:
                 s['next_snowball'] = time.time() + max(3600, period * 4)
@@ -702,7 +706,8 @@ class Scheduler:
 
         def _run_upgrade(agent='scout-unverified-1'):
             return self._scout_step('unverified', lambda: cn_academic.upgrade_unverified_articles(
-                self.store, downloads / 'upgrades', on_progress=self.progress), agent_id=agent)
+                self.store, downloads / 'upgrades', on_progress=self.progress,
+                domestic_only=domestic_only), agent_id=agent)
 
         if streaming:
             tasks['unverified'] = _run_upgrade
@@ -866,7 +871,8 @@ class Scheduler:
                         reports = max(6, workers // 4)
                         upgrades = max(4, workers // 6)
                         if 'unverified' in tasks and time.monotonic() >= next_upgrade_check:
-                            candidates = cn_academic._upgrade_candidates(self.store, 8 * upgrades)
+                            candidates = cn_academic._upgrade_candidates(
+                                self.store, 8 * upgrades, domestic_only=ratio >= 0.99)
                             upgrade_slots = (len(candidates) + 7) // 8
                             next_upgrade_check = time.monotonic() + 1.0
                         limits = {

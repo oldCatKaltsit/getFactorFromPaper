@@ -238,11 +238,13 @@ def _oa_pdf(item):
     return None
 
 
-def _upgrade_candidates(store, limit, *, reserve=False):
+def _upgrade_candidates(store, limit, *, reserve=False, domestic_only: bool = False):
     if limit <= 0:
         return []
     query = """SELECT article_id, work_id FROM articles WHERE status='UNVERIFIED'
                AND (work_id GLOB 'arXiv:?*' OR (work_id GLOB '10.*' AND ?))"""
+    if domestic_only:
+        query += " AND region='cn'"
     candidates = []
     include_doi = not is_openalex_cooling_down()
     with store.transaction() as conn, _UPGRADE_LOCK:
@@ -264,9 +266,9 @@ def _upgrade_candidates(store, limit, *, reserve=False):
 
 
 def upgrade_unverified_articles(store, download_dir: Path, *, limit: int = 8,
-                                on_progress=None) -> dict[str, int]:
+                                on_progress=None, domestic_only: bool = False) -> dict[str, int]:
     result = dict(checked=0, upgraded=0, skipped=0, failed=0)
-    batch = _upgrade_candidates(store, limit, reserve=True)
+    batch = _upgrade_candidates(store, limit, reserve=True, domestic_only=domestic_only)
     unstarted = {aid for aid, _ in batch}
     try:
         for aid, work_id in batch:
@@ -430,7 +432,8 @@ def _new_references(store, refs, seen, limit):
 
 
 def ingest_citation_snowball(store, download_dir: Path, *, max_refs: int = 5,
-                             require_pdf: bool = False, on_progress=None) -> dict[str, Any]:
+                             require_pdf: bool = False, on_progress=None,
+                             domestic_only: bool = False) -> dict[str, Any]:
     result = dict(checked=0, added=0, skipped=0)
     if max_refs <= 0:
         return result
@@ -479,7 +482,10 @@ def ingest_citation_snowball(store, download_dir: Path, *, max_refs: int = 5,
             if wid not in pending:
                 continue
             pending.remove(wid)
-            kind = "cn_openalex" if _authors(item)[1] else "openalex_reference"
+            institution = _authors(item)[1]
+            if domestic_only and not institution:
+                continue  # All unadded references count toward skipped below.
+            kind = "cn_openalex" if institution else "openalex_reference"
             doi = _doi(item.get("doi"))
             if doi:
                 with store.transaction() as conn:
