@@ -1,0 +1,20 @@
+[Unit]
+Description=Quant 7x24 Rolling Cycle (3h Factor Mining + Hourly Pages Push -> 1.5h RSI)
+After=network-online.target odl-hybrid.service
+Wants=network-online.target odl-hybrid.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/quantparaMining
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+ExecStart=/bin/bash /opt/quantparaMining/agentParaSearch/scripts/run_7x24_3h_mine_1h30_rsi.sh
+KillMode=mixed
+TimeoutStopSec=5min
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
