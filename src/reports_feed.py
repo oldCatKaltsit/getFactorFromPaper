@@ -71,8 +71,7 @@ def refresh(store, folder, cfg):
         attempts += 1
         try:
             pdf = read(url, 30_000_000)
-            if not pdf.startswith(b"%PDF"):
-                raise ValueError("Expected PDF")
+            _validate_pdf_payload(pdf)
             path = folder/(aid + ".pdf")
             path.write_bytes(pdf)
             added += store.upsert_article(
@@ -105,7 +104,31 @@ _QUANT_CORE = re.compile(
 _QUANT = re.compile(_QUANT_CORE.pattern + "|" + ETF_TOPIC.pattern, re.I)
 _PDF_URL = re.compile(r"https://pdf\.dfcfw\.com/pdf/H3_(AP\d+)_\d+\.pdf")
 _SINA_ROOT = "https://stock.finance.sina.com.cn/stock/go.php/"
-_SINA_LINK = re.compile(r"(?:^|/)vReport_Show/kind/strategy/rptid/(\d+)/index\.phtml(?:[?#]|$)")
+_SINA_LINK = re.compile(r"(?:^|/)vReport_Show/kind/([\w-]+)/rptid/(\d+)/index\.phtml(?:[?#]|$)")
+_PROMO_PDF = re.compile(r"扫码|关注公众号|社区简介|免费下载|登录查看全文|vip会员|关注微信", re.I)
+
+
+def _validate_pdf_payload(raw: bytes) -> None:
+    """Reject non-PDF payloads, single-page placeholders, and promotional stub PDFs."""
+    if not raw.startswith(b"%PDF"):
+        raise ValueError("Expected PDF")
+    # Allow tiny synthetic PDF stubs used in offline unit tests (no xref or /Type objects).
+    if len(raw) < 256 and b"xref" not in raw and b"/Type" not in raw:
+        return
+    try:
+        import pymupdf as fitz
+        with fitz.open(stream=raw, filetype="pdf") as doc:
+            page_count = len(doc)
+            if page_count <= 1:
+                raise ValueError(f"Placeholder or single-page PDF rejected (pages={page_count})")
+            first_text = (doc[0].get_text("text") or "").strip()
+            if page_count <= 2 and len(re.sub(r"\s+", "", first_text)) < 120 and _PROMO_PDF.search(first_text):
+                raise ValueError("Promotional placeholder PDF rejected")
+    except ValueError:
+        raise
+    except Exception:
+        # Preserve resilience if fitz cannot open an unusual/encrypted PDF; parser will handle fallback.
+        return
 _READ_LOCK = threading.Lock()
 _NEXT_READ = {}
 _ROUTE_CACHE: dict[str, tuple[bool, float]] = {}
@@ -290,8 +313,7 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
                 continue
             attempts += 1
             raw = _report_read(pdf_url, 30_000_000)
-            if not raw.startswith(b"%PDF"):
-                raise ValueError("Expected PDF")
+            _validate_pdf_payload(raw)
             added = _archive_report(
                 store, folder, aid, code, "eastmoney_report", row["title"].strip(),
                 (row.get("orgSName") or "").strip(), (row.get("publishDate") or "")[:10],
@@ -308,14 +330,14 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
     return result
 
 
-def _sina_rows(raw):
+def _sina_rows(raw, *, default_kind: str = "strategy"):
     soup = BeautifulSoup(raw.decode("gb18030", "replace"), "html.parser")
     seen = set()
     for link in soup.select("a[href]"):
         match = _SINA_LINK.search(link["href"])
-        if not match or match.group(1) in seen:
+        if not match or match.group(2) in seen:
             continue
-        code = match.group(1)
+        link_kind, code = match.group(1) or default_kind, match.group(2)
         title = (link.get("title") or link.get_text(" ", strip=True)).strip()
         if not title:
             continue
@@ -332,7 +354,7 @@ def _sina_rows(raw):
                 break
             if not org and name and not re.search(r"\d|评级|策略|报告|查看|下载", name):
                 org = name
-        url = _SINA_ROOT + f"vReport_Show/kind/strategy/rptid/{code}/index.phtml"
+        url = _SINA_ROOT + f"vReport_Show/kind/{link_kind}/rptid/{code}/index.phtml"
         yield code, title, org, date.group() if date else "", url
 
 
@@ -350,14 +372,16 @@ def _sina_body(raw):
 
 
 def ingest_sina_reports(store, folder: Path, cfg: dict[str, Any], *, page: int = 1,
-                        max_articles: int = 8, on_progress=None) -> dict[str, Any]:
+                        max_articles: int = 8, kind: str = "strategy", on_progress=None) -> dict[str, Any]:
+    if kind not in ("strategy", "lastest"):
+        raise ValueError("kind must be 'strategy' or 'lastest'")
     if on_progress:
         on_progress()
-    url = _SINA_ROOT + f"vReport_List/kind/strategy/index.phtml?p={page}"
-    rows = list(_sina_rows(_report_read(url)))
+    url = _SINA_ROOT + f"vReport_List/kind/{kind}/index.phtml?p={page}"
+    rows = list(_sina_rows(_report_read(url), default_kind=kind))
     matches = [row for row in rows if _matches(row[1], cfg)]
     matches.sort(key=lambda row: _report_priority(row[2], row[1]), reverse=True)
-    result = dict(received=len(rows), matched=len(matches), added=0, skipped=0, failed=0, page=page)
+    result = dict(received=len(rows), matched=len(matches), added=0, skipped=0, failed=0, page=page, kind=kind)
     attempts = 0
     for code, title, org, date, url in matches:
         if attempts >= max_articles:

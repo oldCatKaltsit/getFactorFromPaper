@@ -138,3 +138,42 @@ class BrokerFeedTests(unittest.TestCase):
             result = reports_feed.ingest_sina_reports(self.store, self.folder, {}, max_articles=1)
         self.assertEqual((result["matched"], result["added"]), (2, 1))
         self.assertTrue(self.store.has_article("sina_2"))
+
+    def test_placeholder_single_page_pdf_rejected_and_multi_page_accepted(self):
+        import pymupdf as fitz
+
+        def make_pdf(pages):
+            doc = fitz.open()
+            for text in pages:
+                page = doc.new_page()
+                page.insert_text((72, 72), text)
+            data = doc.tobytes()
+            doc.close()
+            return data
+
+        one_page = make_pdf(["Cover page only"])
+        two_page_ok = make_pdf(["Factor research cover", "Section 1: Alpha factor formula and IC results."])
+        rows = [
+            {"title": "金融工程深度专题：ETF轮动", "orgSName": "兴业证券", "infoCode": "AP10"},
+            {"title": "多因子选股深度研究", "orgSName": "华泰证券", "infoCode": "AP11"},
+        ]
+        with patch.object(reports_feed, "_report_read",
+                          side_effect=[json.dumps({"data": rows}).encode(), one_page, two_page_ok]):
+            result = reports_feed.ingest_eastmoney_api(self.store, self.folder, {}, qtype=1, max_downloads=2)
+        self.assertEqual((result["failed"], result["added"]), (1, 1))
+        self.assertFalse(self.store.has_article("eastmoney_AP10"))
+        self.assertTrue(self.store.has_article("eastmoney_AP11"))
+
+    def test_sina_lastest_feed_preserves_link_kind(self):
+        listing = (
+            '<tr><td><a href="/vReport_Show/kind/industry/rptid/88/index.phtml">行业ETF轮动深度专题</a></td>'
+            '<td>兴业证券</td></tr>'
+        )
+        detail = '<div class="blk_container">' + "行业ETF轮动因子构建与分层回测结果。" * 20 + "</div>"
+        with patch.object(reports_feed, "_report_read",
+                          side_effect=[s.encode("gb18030") for s in (listing, detail)]) as read:
+            result = reports_feed.ingest_sina_reports(self.store, self.folder, {}, max_articles=1, kind="lastest")
+        self.assertEqual((result["kind"], result["added"]), ("lastest", 1))
+        self.assertIn("kind/lastest/index.phtml", read.call_args_list[0].args[0])
+        self.assertIn("kind/industry/rptid/88/index.phtml", read.call_args_list[1].args[0])
+        self.assertTrue(self.store.has_article("sina_88"))

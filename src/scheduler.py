@@ -404,7 +404,7 @@ class Scheduler:
             "cn_sources": "国内私募与基金研究", "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
             "eastmoney": "东财研报周索引", "eastmoney_api": "东财金工策略研报",
             "eastmoney_api_2": "东财行业量化研报", "cn_arxiv": "arXiv 中国市场研究",
-            "sina_reports": "新浪财经公开研报", "cn_journal": "国内金融核心期刊",
+            "sina_reports": "新浪财经公开研报", "sina_latest": "新浪财经最新研报", "cn_journal": "国内金融核心期刊",
             "cn_lab_watchlist": "国内高校持续研究课题组",
             "cn_snowball": "文献引用雪球追踪", "catalog": "检索文献目录",
             "latest": "arXiv 最新论文", "history": "arXiv 历史论文",
@@ -570,21 +570,24 @@ class Scheduler:
                 with self._lock:
                     s[key] = em_page % 300 + 1
 
-        def _run_sina(agent='scout-sina' if 'scout-sina' in ids else em_agent):
+        def _run_sina(agent='scout-sina' if 'scout-sina' in ids else em_agent, *, kind='strategy'):
             from .reports_feed import ingest_sina_reports
-            sp = _claim_page('sina_page', 200)
+            page_key = 'sina_page' if kind == 'strategy' else 'sina_latest_page'
+            step_name = 'sina_reports' if kind == 'strategy' else 'sina_latest'
+            sp = _claim_page(page_key, 200)
             page = 1 if not streaming and sp % 3 == 0 else sp
             ok = self._scout_step(
-                'sina_reports',
+                step_name,
                 lambda: ingest_sina_reports(self.store, downloads / 'sina', cfg, page=page,
                                             max_articles=max(4, min(12, int(cfg.get('report_downloads') or 8))),
-                                            on_progress=self.progress),
-                f"策略公开研报第 {page} 页", agent_id=agent,
+                                            kind=kind, on_progress=self.progress),
+                f"{'策略' if kind == 'strategy' else '最新'}公开研报第 {page} 页", agent_id=agent,
             )
             with self._lock:
                 if ok and not streaming:
-                    s['sina_page'] = sp % 200 + 1
-                s['next_sina'] = time.time() + (period if ok else self.retry_after)
+                    s[page_key] = sp % 200 + 1
+                if kind == 'strategy':
+                    s['next_sina'] = time.time() + (period if ok else self.retry_after)
 
         def _run_cn_arxiv(agent='scout-cn-arxiv'):
             from .ingest import ingest_cn_arxiv
@@ -738,6 +741,8 @@ class Scheduler:
                     tasks['eastmoney_api_2'] = partial(_run_eastmoney, 1)
             if cfg.get('sina_reports_enabled', True) and int(cfg.get('report_downloads', 0)) > 0 and due('next_sina'):
                 tasks['sina_reports'] = _run_sina
+                if (streaming or 'scout-sina-2' in ids) and cfg.get('sina_latest_enabled', True):
+                    tasks['sina_latest'] = partial(_run_sina, kind='lastest')
         if (streaming or 'scout-cn-arxiv' in ids) and cfg.get('cn_arxiv_enabled', True):
             tasks['cn_arxiv'] = _run_cn_arxiv
         if cfg.get('cn_academic_enabled', False):
