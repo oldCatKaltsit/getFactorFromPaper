@@ -1,0 +1,23 @@
+[Unit]
+Description=Quant factor mining and nightly RSI
+After=network-online.target odl-hybrid.service
+Wants=network-online.target odl-hybrid.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/quantparaMining/agentParaSearch
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+EnvironmentFile=-/etc/default/quant-dual-loop
+ExecStart=/bin/bash /opt/quantparaMining/agentParaSearch/scripts/run_dual_loop_24x7.sh
+KillMode=mixed
+TimeoutStopSec=15min
+Restart=on-failure
+RestartSec=15
+StandardOutput=append:/opt/quantparaMining/agentParaSearch/runs/dual-loop.log
+StandardError=append:/opt/quantparaMining/agentParaSearch/runs/dual-loop.log
+
+[Install]
+WantedBy=multi-user.target

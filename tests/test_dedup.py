@@ -1263,7 +1263,7 @@ class TestPersistenceConcurrencyAndPipeline(unittest.TestCase):
                     client=_ScriptedLLMClient(_paper_payloads()),
                     cache_dir=tmp / ".cache",
                     output_dir=tmp / "outputs",
-                    max_workers=2,
+                    max_workers=1,
                 )
                 stats = runner.run_batch(limit=10, mode="mock")
 

@@ -98,12 +98,19 @@ _WINDOW_WARNING = "原文参数单位含自然时间口径，DSL 已按交易日
 
 
 def _page_contains(doc: ParsedDocument, page: int, needle: str) -> bool:
-    """Check native text and the same slow-track excerpts available to the model."""
+    """Check native text, slow-track excerpts, and ODL hybrid formulas/tables."""
     if needle in compact(doc.pages[page - 1]):
         return True
     slow = getattr(doc, "slow_pages", {}).get(page, "")
     tables = getattr(doc, "tables", {}).get(page, [])
-    return needle in compact(slow) or any(needle in compact(table) for table in tables)
+    odl_formulas = getattr(doc, "odl_formulas", {}).get(page, [])
+    odl_tables = getattr(doc, "odl_tables", {}).get(page, [])
+    return (
+        needle in compact(slow)
+        or any(needle in compact(table) for table in tables)
+        or any(needle in compact(formula) for formula in odl_formulas)
+        or any(needle in compact(table) for table in odl_tables)
+    )
 
 
 def _return_pair(quote: str, metric: str, value: str) -> bool:

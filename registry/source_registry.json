@@ -1,0 +1,808 @@
+{
+  "schema_version": "1.1",
+  "updated_at": "2026-12-28",
+  "source_phase": "Phase 1（仅免费/公开源与公开元数据；付费终端 Wind/iFinD/Choice 及券商 VIP 库留待 Phase 2，严禁绕过登录与付费墙）",
+  "focus_positioning": "国内中低频量化选股对标上海华年私募站位（量价约70%/基本面约30%、非高频）+ 新财富头部金工（Tier-1/Tier-2）+ ETF 专项公开编制方案 + 国内常青高校课题组与 6 本中文核心期刊；海外信源已按阶段 1 策略（domestic_ratio = 1.0）暂停自动抓取。",
+  "domestic_ratio": 1.0,
+  "status_legend": {
+    "active": "已接入并启用",
+    "active_portal": "Phase 1 已核验公开固定入口（导航/取证/按需直链检索，非自动全站爬取）",
+    "planned_etf": "阶段 2 规划接入的 ETF 公开合规信源",
+    "inbox_only": "仅通过合规授权人工投递 inbox/<channel>/ 接入",
+    "restricted_recheck": "2026-12-28 实测受限/不可达（每期复查、失败另记不作零命中，严禁绕过限制）",
+    "phase2_paid": "付费/终端订阅源，Phase 1 不扫描，待 Phase 2 统一切换",
+    "paused_stage1": "阶段 1 已暂停（domestic_ratio = 1.0）"
+  },
+  "discovery_governance": {
+    "single_source_of_truth": "来源权重、配额、年份下限等策略集中写入配置与注册表，代码与文档共用同一口径，禁止两套并存分叉。",
+    "original_pdf_verification": "原件优先认机构自有直链（券商 CRM/CRD 文档域、官网 /jfimg 上传域、交易所公开页）；下载后必验页数与正文长度，页数 <= 1 或首页为聚合站/社区推广介绍的判为占位页拒收；目录/节选/摘要不能冒充原件。",
+    "historical_backfill_bounds": {
+      "ratio_budget": "历史补扫 70% / 增量扫描 30%（按去重后贡献动态调整）",
+      "collection_boundary_year": 2001,
+      "credible_floor_year": 2005,
+      "mainstream_usable_year": 2010,
+      "strongest_evidence_year": 2016,
+      "pre_2005_policy": "2005 年以前（股权分置改革前）样本仅作历史档案，不进可用池、不当今日证据引用；每条历史因子必须记录原文样本区间（sample_start/sample_end）。"
+    },
+    "report_attribution_rules": {
+      "periodic_tracking": "周报/月报仅列因子排名或跟踪表现的标【定期跟踪】，须回溯首篇定义报告；不把组合/策略表现直接归因给单个成分因子。",
+      "journal_origin_review": "券商研报采用或转引学术期刊构造与测试结果的标【期刊来源·重点复核】，同时记录券商原件与原刊出处。",
+      "pit_disclosure": "财务类因子须按巨潮/上交所/深交所原始公告日核对当期可得版本，严禁用最新修订财报回填历史。"
+    },
+    "direction_scoring_formula": "0.4 * 证据强度 + 0.4 * A股适配性 + 0.2 * (6 - 实现成本)（各项 1-5 分，仅用于方向排序，不限制因子收录）"
+  },
+  "sources": [
+    {
+      "id": "eastmoney_api_qtype2",
+      "name": "东方财富研报 API（qType=2 金工/策略）",
+      "category": "broker_research",
+      "source_kind": "eastmoney_report",
+      "access_method": "API",
+      "url_or_endpoint": "https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2020-01-01&endTime={END_TIME}&pageNo={PAGE}&qType=2",
+      "compliance_and_rate_limit": "公开 JSON 接口，直连优先并自动回退代理（retries=3）；reportapi.eastmoney.com 与详情页 data.eastmoney.com/report/zw_strategy.jshtml 均按 0.25s 间隔节流；遇 403/429 立即熔断停页，无登录/验证码绕过。",
+      "tier_weight": "基础权重 3.5（中低频实务/ETF +0.5）；已接入 registry/top_brokers.json：新财富 Tier-1（兴业/长江/申万宏源/国信/招商/国盛，+0.8，最高 4.8）与 Tier-2（广发/华泰/开源/中信建投/国泰海通/天风/中金，+0.4，最高 4.4）在抓取排序与解析出队均自动插队。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/reports_feed.py:ingest_eastmoney_api(qtype=2)"
+    },
+    {
+      "id": "eastmoney_api_qtype1",
+      "name": "东方财富研报 API（qType=1 行业量化）",
+      "category": "broker_research",
+      "source_kind": "eastmoney_report",
+      "access_method": "API",
+      "url_or_endpoint": "https://reportapi.eastmoney.com/report/list?pageNo={PAGE}&pageSize=100&qType=1&beginTime=2020-01-01&endTime={END_TIME}",
+      "compliance_and_rate_limit": "公开 JSON 接口，直连优先并自动回退代理（retries=3）；间隔 0.25s；直接根据 infoCode 拼接 PDF 地址；遇 403/429 立即停页。仅入库通过量化/行业轮动/中低频主题过滤的研报。",
+      "tier_weight": "基础权重 3.5（中低频实务/ETF +0.5）；已接入 registry/top_brokers.json 头部券商加权（Tier-1 最高 4.8、Tier-2 最高 4.4）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/reports_feed.py:ingest_eastmoney_api(qtype=1)"
+    },
+    {
+      "id": "eastmoney_pdf_cdn",
+      "name": "东方财富公开研报 PDF CDN（pdf.dfcfw.com）",
+      "category": "broker_research",
+      "source_kind": "eastmoney_report",
+      "access_method": "Web",
+      "url_or_endpoint": "https://pdf.dfcfw.com/pdf/H3_{AP_CODE}_1.pdf",
+      "compliance_and_rate_limit": "公开 PDF 资源，按 0.06s 间隔节流，单文件上限 30MB，强校验 %PDF 文件头；若因 Referer/频控被拒（403/429），严禁绕过，改为人工下载后投递至 inbox/eastmoney/。",
+      "tier_weight": "随上游研报机构与标题继承：基础 3.5，命中中低频/ETF +0.5，叠加已生效的 registry/top_brokers.json（Tier-1 +0.8 最高 4.8、Tier-2 +0.4 最高 4.4）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/reports_feed.py:_eastmoney_pdf / refresh"
+    },
+    {
+      "id": "manymore13_report_index",
+      "name": "manymore13/report 东财研报周索引",
+      "category": "broker_research",
+      "source_kind": "eastmoney_report",
+      "access_method": "Web",
+      "url_or_endpoint": "https://raw.githubusercontent.com/manymore13/report/main/eastmoney/week.md",
+      "compliance_and_rate_limit": "GitHub 公开 Markdown 周索引，默认主机间隔 0.35s，禁止重定向，大小上限 5MB；仅解析其中指向 pdf.dfcfw.com 的公开链接，遇 429 立即停抓。",
+      "tier_weight": "基础权重 3.5（标题含“金融工程/私募/选股/中低频/多因子”优先排序，命中中低频实务 +0.5 至 4.0）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/reports_feed.py:refresh"
+    },
+    {
+      "id": "sina_strategy_reports",
+      "name": "新浪财经策略公开研报",
+      "category": "broker_research",
+      "source_kind": "sina_report",
+      "access_method": "Web",
+      "url_or_endpoint": "https://stock.finance.sina.com.cn/stock/go.php/vReport_List/kind/strategy/index.phtml?p={PAGE}",
+      "compliance_and_rate_limit": "公开 HTML 页面（GB18030 解码），按 0.25s 间隔节流，retries=3；自动检测登录/付费/验证码/访问频繁提示并直接跳过；仅保留去空白后 ≥200 字的公开正文（public_prose），遇 403/429 停页。",
+      "tier_weight": "基础权重 3.5（命中中低频实务关键词 +0.5 至 4.0）；因正文多为摘要/文本而非原始 PDF，证据等级通常低于原件 PDF。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/reports_feed.py:ingest_sina_reports"
+    },
+    {
+      "id": "sina_latest_reports_portal",
+      "name": "新浪财经最新研报中心（固定公开入口）",
+      "category": "broker_research",
+      "source_kind": "sina_report_latest",
+      "access_method": "Web",
+      "url_or_endpoint": "https://stock.finance.sina.com.cn/stock/go.php/vReport_List/kind/lastest/index.phtml",
+      "compliance_and_rate_limit": "2026-12-28 实测公开可访；用于按标题/机构/日期核查最新研报线索，注意区分转载日与发布日；仅取公开页，遇登录/频控立即跳过。",
+      "tier_weight": "研报中心线索入口（同 broker_research 基础权重 3.5，叠加 top_brokers.json 最高 4.8）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "eastmoney_report_center_portal",
+      "name": "东方财富研报中心主页（固定公开入口）",
+      "category": "broker_research",
+      "source_kind": "eastmoney_report",
+      "access_method": "Web",
+      "url_or_endpoint": "https://data.eastmoney.com/report/",
+      "compliance_and_rate_limit": "2026-12-28 实测公开可访；用于按标题/机构/日期核查具体报告；注意 pdf.dfcfw.com 是东财分发域而非券商官网，须核对原发布日期。",
+      "tier_weight": "研报中心线索入口（配合东财 API 与 top_brokers.json 头部加权使用）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "broker_htsc_official_direct",
+      "name": "华泰证券官网与公开 PDF 直链域",
+      "category": "broker_official_direct",
+      "source_kind": "broker_research",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.htsc.com.cn/（公开 PDF 检索：site:crm.htsc.com.cn 单因子测试 等 CRM/CRD 与 /jfimg 文档域）",
+      "compliance_and_rate_limit": "2026-12-28 实测公开可访；用于核实机构、金工团队与公开原件 PDF，严禁拼造网址；下载后须校验页数 > 1 且非推广占位页。",
+      "tier_weight": "券商官网原件最高可信入口（Tier-2 华泰证券叠加权重最高 4.4，且为系列回溯“单因子测试/人工智能选股”核心直链源）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0 & §3A"
+    },
+    {
+      "id": "broker_citics_official_direct",
+      "name": "中信证券官网（固定公开入口）",
+      "category": "broker_official_direct",
+      "source_kind": "broker_research",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.citics.com/newsite/",
+      "compliance_and_rate_limit": "2026-12-28 实测公开可访；用于核验机构与研究团队署名及官网公开报告原件，严禁拼造网址或绕过登录。",
+      "tier_weight": "券商官网原件核验入口（基础权重 3.5，中低频/ETF 专题 +0.5 至 4.0）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "fxbaogao_quant_public",
+      "name": "发现报告 · 金工量化公开栏目",
+      "category": "broker_platform_public",
+      "source_kind": "inbox_fxbaogao",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.fxbaogao.com/category/18",
+      "compliance_and_rate_limit": "Phase 1 常规免费检索清单必查平台（2026-12-28 核对）；仅查公开元数据/目录与免费公开页，目录/节选/摘要不能冒充原件，授权原件 PDF 走 inbox/fxbaogao/。",
+      "tier_weight": "商业平台免费公开线索源（原件入库按实际发行券商继承 Tier-1/Tier-2 权重，最高 4.8）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "vzkoo_public",
+      "name": "未来智库公开研报入口",
+      "category": "broker_platform_public",
+      "source_kind": "broker_research",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.vzkoo.com/",
+      "compliance_and_rate_limit": "Phase 1 常规免费检索清单必查平台（2026-12-28 核对）；仅查公开部分，不绕过登录/付费墙，摘要/节选仅作线索不冒充原件。",
+      "tier_weight": "商业平台免费公开线索源（原件入库按实际发行券商继承 Tier-1/Tier-2 权重）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "robo_datayes_public",
+      "name": "萝卜投研公开研报入口",
+      "category": "broker_platform_public",
+      "source_kind": "inbox_robo",
+      "access_method": "Web",
+      "url_or_endpoint": "https://robo.datayes.com/",
+      "compliance_and_rate_limit": "Phase 1 免费公开平台（2026-12-28 核对）；仅查公开部分，严禁绕过登录；授权导出原件走 inbox/robo/。",
+      "tier_weight": "商业平台免费公开线索源（原件入库按实际发行券商继承 Tier-1/Tier-2 权重）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "nxny_public",
+      "name": "股票报告网公开入口",
+      "category": "broker_platform_public",
+      "source_kind": "broker_research",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.nxny.com/",
+      "compliance_and_rate_limit": "2026-12-28 核对公开入口；仅查公开部分，目录/节选/截图/转载不能冒充原件，须校验页数 > 1 且非推广占位 PDF。",
+      "tier_weight": "商业平台免费公开线索源（原件入库按实际发行券商继承 Tier-1/Tier-2 权重）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "hibor_restricted",
+      "name": "慧博投研资讯（受限入口 · 每期复查）",
+      "category": "restricted_or_phase2",
+      "source_kind": "inbox_hibor",
+      "access_method": "Inbox",
+      "url_or_endpoint": "https://www.hibor.com.cn/",
+      "compliance_and_rate_limit": "2026-12-28 实测返回提示页/登录受限；每期复查、失败另记不作零命中，Phase 1 不绕过登录，授权导出走 inbox/hibor/。",
+      "tier_weight": "受限商业平台（授权原件入库按发行券商继承权重）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "restricted_recheck",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "swsc_restricted",
+      "name": "西南证券官网（受限入口 · 403）",
+      "category": "restricted_or_phase2",
+      "source_kind": "broker_research",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.swsc.com.cn/",
+      "compliance_and_rate_limit": "2026-12-28 实测 HTTP 403；每期复查、失败另记不作零命中，不绕过访问控制。",
+      "tier_weight": "普通券商官网（基础 3.5）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "restricted_recheck",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "foundersc_restricted",
+      "name": "方正证券官网（受限入口 · 连接失败）",
+      "category": "restricted_or_phase2",
+      "source_kind": "broker_research",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.foundersc.com/",
+      "compliance_and_rate_limit": "2026-12-28 实测连接失败；每期复查、失败另记不作零命中。",
+      "tier_weight": "普通券商官网（基础 3.5）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "restricted_recheck",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "paid_terminals_phase2",
+      "name": "付费终端与券商 VIP 库（Wind / iFinD / Choice / VIP）",
+      "category": "restricted_or_phase2",
+      "source_kind": "inbox_wind / inbox_ths",
+      "access_method": "Inbox",
+      "url_or_endpoint": "inbox/{wind,ths}/（Phase 1 不主动扫描，待 Phase 2 评估接入）",
+      "compliance_and_rate_limit": "Phase 1 明确排除（不购买、不登录、不绕过付费墙）；已有授权导出的文件仅经人工 inbox/ 投递，待免费扫描流程完善后再统一切入 Phase 2。",
+      "tier_weight": "Phase 2 规划付费源（授权原件入库按发行券商继承权重）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待 Phase 2 启用"
+      },
+      "status": "phase2_paid",
+      "code_ref": "出处：securities-factor-direction 12.28 §Operating principles & §3"
+    },
+    {
+      "id": "cninfo_pit_disclosure",
+      "name": "巨潮资讯网（上市公司原始公告 PIT 核验）",
+      "category": "pit_disclosure_official",
+      "source_kind": "inbox_cninfo",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.cninfo.com.cn/",
+      "compliance_and_rate_limit": "2026-12-28 核对官方指定信息披露平台；按证券代码、报告期、公告日核查财报及更正，保留当期可得版本，严禁用最新修订回填历史。",
+      "tier_weight": "财务/基本面因子 Point-in-Time（PIT）防未来函数权威取证源。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "PIT 核验取证源"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "sse_pit_disclosure",
+      "name": "上交所上市公司公告披露页",
+      "category": "pit_disclosure_official",
+      "source_kind": "pit_disclosure_sse",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.sse.com.cn/disclosure/listedinfo/announcement/",
+      "compliance_and_rate_limit": "2026-12-28 核对交易所官方公告页；用于沪市财报公告时点核对与防未来数据取证，遵守站点频控。",
+      "tier_weight": "沪市财务/事件驱动因子 PIT 权威取证源。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "PIT 核验取证源"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "szse_pit_disclosure",
+      "name": "深交所上市公司公告披露页",
+      "category": "pit_disclosure_official",
+      "source_kind": "pit_disclosure_szse",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.szse.cn/disclosure/listed/notice/index.html",
+      "compliance_and_rate_limit": "2026-12-28 核对交易所官方公告页；用于深市财报公告时点核对与防未来数据取证，遵守站点频控。",
+      "tier_weight": "深市财务/事件驱动因子 PIT 权威取证源。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "PIT 核验取证源"
+      },
+      "status": "active_portal",
+      "code_ref": "出处：securities-factor-direction 12.28 §3.0"
+    },
+    {
+      "id": "csindex_etf_methodology",
+      "name": "中证指数编制方案 PDF 直链",
+      "category": "etf_official",
+      "source_kind": "etf_methodology_csindex",
+      "access_method": "Web",
+      "url_or_endpoint": "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/{INDEX_CODE}_Index_Methodology_cn.pdf",
+      "compliance_and_rate_limit": "公开 PDF 直链已核验可打开（官网入口：https://www.csindex.com.cn/）；仅按需低频拉取特定指数编制方案，官网检索页反爬情况待人工核实，如遇限制走人工 inbox/。",
+      "tier_weight": "规划 ETF / Smart Beta 权威基准源（高可信规则源，用于核对成分筛选、加权与调仓频率；具体权重值待阶段 2 ETF 适配器接入时写入 source_policy.py）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "planned_etf",
+      "code_ref": "待阶段 2 接入（出处：阶段 0 调研）"
+    },
+    {
+      "id": "cnindex_etf_methodology",
+      "name": "国证指数编制方案 PDF 直链",
+      "category": "etf_official",
+      "source_kind": "etf_methodology_cnindex",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.cnindex.com.cn/docs/gz_{INDEX_CODE}.pdf",
+      "compliance_and_rate_limit": "公开 PDF 直链已核验（阶段 0 实测打开 399381、980017）；列表页路径尚未逐条核验。低频按指数代码取 PDF，不爬取受限页面。",
+      "tier_weight": "规划 ETF / Smart Beta 权威基准源（与中证指数编制方案并列，规则确定性强；具体权重值待阶段 2 ETF 适配器接入时确认）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "planned_etf",
+      "code_ref": "待阶段 2 接入（出处：阶段 0 调研）"
+    },
+    {
+      "id": "sse_etf_list",
+      "name": "上交所 ETF 列表页与资料站",
+      "category": "etf_official",
+      "source_kind": "etf_exchange_sse",
+      "access_method": "Web",
+      "url_or_endpoint": "http://www.sse.com.cn/assortment/fund/etf/list/（资料站：https://etf.sse.com.cn/）",
+      "compliance_and_rate_limit": "公开信息页，但整站常有频控；严格禁爬面向特定参与者的 PCF/申赎清单。建议低频获取公开列表/公告或由人工导出至 inbox/；折溢价基于 IOPV 与成交价自行计算。",
+      "tier_weight": "规划 ETF 基础元信息权威源（辅助校准标的池、规模与公告日期；不直接产出高频申赎套利因子）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "planned_etf",
+      "code_ref": "待阶段 2 接入（出处：阶段 0 调研）"
+    },
+    {
+      "id": "szse_etf_list",
+      "name": "深交所 ETF / 全部基金列表页",
+      "category": "etf_official",
+      "source_kind": "etf_exchange_szse",
+      "access_method": "Web",
+      "url_or_endpoint": "https://investor.szse.cn/market/product/list/etfList/index.html（全部基金：http://www.szse.cn/market/product/list/all/index.html）",
+      "compliance_and_rate_limit": "公开动态渲染页面，阶段 0 检索可见表格；建议低频合规浏览导出至 inbox/，严禁绕过频控或爬取非公开申赎数据。",
+      "tier_weight": "规划 ETF 基础元信息权威源（与上交所 ETF 列表互补，用于全市场 ETF 池对齐与 Smart Beta 对照）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "planned_etf",
+      "code_ref": "待阶段 2 接入（出处：阶段 0 调研）"
+    },
+    {
+      "id": "simuwang_private_fund",
+      "name": "私募排排网公开资讯及合规 inbox 通道",
+      "category": "private_fund_industry",
+      "source_kind": "cn_simuwang / inbox_simuwang",
+      "access_method": "Inbox",
+      "url_or_endpoint": "https://www.simuwang.com/news（本地投递目录：inbox/simuwang/）",
+      "compliance_and_rate_limit": "遵循 robots.txt，crawl_delay >= 2s（若站点要求 >15s 则跳过）；检测登录/验证码/安全验证即中止。因列表页多为 SPA 动态渲染（代码自动标注 spa_use_inbox），主接入方式为授权资料人工投递 inbox/simuwang/。",
+      "tier_weight": "最高档重点机构（private_fund）：基础权重 4.2（KEY_INSTITUTIONS 强制 >= 4.2；命中中低频实务可继续上浮）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "inbox_only",
+      "code_ref": "src/cn_sources.py / src/ingest.py:ingest_inbox"
+    },
+    {
+      "id": "howbuy_fund_news",
+      "name": "好买基金公开资讯及合规 inbox 通道",
+      "category": "private_fund_industry",
+      "source_kind": "cn_howbuy / inbox_howbuy",
+      "access_method": "Web",
+      "url_or_endpoint": "https://www.howbuy.com/news/（子栏目：c/1.htm、c/31.htm、c/41.htm；本地投递：inbox/howbuy/）",
+      "compliance_and_rate_limit": "遵循 robots.txt，crawl_delay >= 2s（>15s 跳过），单站默认上限 cn_max_per_site=8，单页大小上限 2MB，超时 10s；过滤高频/微结构/做市/招聘噪音，检测到登录/验证码立即停止并改走 inbox/howbuy/。",
+      "tier_weight": "最高档重点机构（industry_quant）：基础权重 3.8，因命中 KEY_INSTITUTIONS 强制提升至 >= 4.2。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/cn_sources.py:ingest_cn_industry_sources"
+    },
+    {
+      "id": "huanian_private_fund_inbox",
+      "name": "上海华年私募站位资料及合规 inbox 通道",
+      "category": "private_fund_industry",
+      "source_kind": "cn_huanian / inbox_huanian",
+      "access_method": "Inbox",
+      "url_or_endpoint": "inbox/huanian/（中基协管理人公示复核：https://gs.amac.org.cn/amac-infodisc/res/pof/manager/index.html，无核实稳定官网 URL）",
+      "compliance_and_rate_limit": "阶段 0 未核实到稳定官网 URL，不编造链接；仅通过人工合规投递授权路演/公开报道材料至 inbox/huanian/，且须在中基协官网复核编号 P1074827 与真实规模区间，谨防混淆同名主体。",
+      "tier_weight": "最高档重点机构（private_fund）：基础权重 4.2（KEY_INSTITUTIONS 强制 >= 4.2）；作为本团队中低频量化选股（量价约70%/基本面约30%）核心策略对标锚点。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "inbox_only",
+      "code_ref": "src/cn_sources.py / src/source_policy.py / src/ingest.py"
+    },
+    {
+      "id": "authorized_broker_industry_inbox",
+      "name": "授权研报与行业量化聚合 inbox 通道",
+      "category": "private_fund_industry",
+      "source_kind": "inbox_{fxbaogao,hibor,eastmoney,yanbaocool,robo,wind,ths,cninfo,industry_quant}",
+      "access_method": "Inbox",
+      "url_or_endpoint": "inbox/<channel>/（支持 PDF/TXT/MD/HTML/HTM）",
+      "compliance_and_rate_limit": "严禁抓取需登录/付费墙/验证码站点；仅由研究成员将合法授权导出的报告手动投放至对应子目录，由 ingest_inbox 按 SHA-256 去重入队，路径严格限制在 inbox/ 根目录内。",
+      "tier_weight": "industry_quant 基础权重 3.8；券商研报渠道（fxbaogao/hibor/eastmoney/yanbaocool/robo/wind/ths/cninfo）基础权重 3.5（命中中低频实务 +0.5 至 4.0）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "inbox_only",
+      "code_ref": "src/ingest.py:ingest_inbox / src/source_policy.py"
+    },
+    {
+      "id": "openalex_cn_academic_labs",
+      "name": "OpenAlex 国内高校常青课题组（cn_academic_labs.json）",
+      "category": "cn_academic",
+      "source_kind": "cn_openalex",
+      "access_method": "API",
+      "url_or_endpoint": "https://api.openalex.org/works?filter=authorships.author.id:{AUTHOR_ID},has_abstract:true[,open_access.is_oa:true]",
+      "compliance_and_rate_limit": "OpenAlex 公开 REST API（携带 OPENALEX_MAILTO 进入礼貌池）；并发信号量 3、请求间隔 0.25s、单响应上限 16MB；HTTP 429 触发共享退避冷却（30s/90s/240s），5xx 重试最多 3 次；仅下载 HTTPS 开放获取 PDF（上限 25MB，require_pdf=true 时自动追加 open_access.is_oa:true）；由 scripts/build_cn_academic_labs.py 核验生成 8 校 17 位常青研究者。",
+      "tier_weight": "常青高校课题组（registry/cn_academic_labs.json）已接入生效，固定高优权重 >= 2.2（高于通用 cn_academic 关键词散搜的 1.6–1.8）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/cn_academic.py:ingest_cn_academic / ingest_citation_snowball"
+    },
+    {
+      "id": "cn_top6_journals_openalex",
+      "name": "国内 6 本中文金融/管理核心期刊（经 OpenAlex ISSN 过滤）",
+      "category": "cn_academic",
+      "source_kind": "cn_journal",
+      "access_method": "API",
+      "url_or_endpoint": "https://api.openalex.org/works?filter=primary_location.source.issn:1002-7246|1002-5502|1000-6788|1003-207X|1007-9807|1000-3894,has_abstract:true",
+      "compliance_and_rate_limit": "与 OpenAlex 国内高校源共享频控（3 并发、0.25s 间隔、429 共享退避 30s/90s/240s）；覆盖《金融研究》(1002-7246)、《管理世界》(1002-5502)、《系统工程理论与实践》(1000-6788)、《中国管理科学》(1003-207X)、《管理科学学报》(1007-9807)、《数量经济技术经济研究》(1000-3894)。仅取开放获取全文或摘要线索，不爬期刊付费墙。",
+      "tier_weight": "cn_academic 基础权重 1.6（命中中低频实务 +0.2 至 1.8）；属国内最高权威核心期刊池，用于支撑 A 股资产定价与实证因子溯源。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/cn_academic.py:CN_TOP_JOURNAL_ISSNS"
+    },
+    {
+      "id": "cn_arxiv_a_share",
+      "name": "中国 / A 股主题 arXiv 预印本（cn_arxiv）",
+      "category": "cn_academic",
+      "source_kind": "cn_arxiv",
+      "access_method": "API",
+      "url_or_endpoint": "https://export.arxiv.org/api/query（PDF：https://arxiv.org/pdf/{ARXIV_ID}.pdf）",
+      "compliance_and_rate_limit": "arXiv 公开 Atom API 与 PDF 下载；并发信号量 2，export.arxiv.org 间隔 1.8s，arxiv.org PDF 间隔 0.15s，429/503 退避重试 2 次（base 12s，cap 60s）；限定 q-fin.PM/ST/TR/CP/GN/RM + A股/CSI300/CSI500 等中国市场词，且仅保留全文 PDF。",
+      "tier_weight": "国内高校预印本高优档：ingest_cn_arxiv 显式写入 priority_weight = 1.8（高于通用 cn_academic 基础权重 1.6，显著高于海外学术 0.6）。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "active",
+      "code_ref": "src/ingest.py:ingest_cn_arxiv / src/source_policy.py:is_cn_china_arxiv"
+    },
+    {
+      "id": "overseas_arxiv_general",
+      "name": "海外 arXiv q-fin 通用预印本（已暂停）",
+      "category": "overseas_paused",
+      "source_kind": "arxiv",
+      "access_method": "API",
+      "url_or_endpoint": "https://export.arxiv.org/api/query",
+      "compliance_and_rate_limit": "阶段 1 已由 domestic_ratio = 1.0 软闸门全面关闭自动抓取（历史参数：2 并发、export.arxiv.org 间隔 1.8s、PDF 间隔 0.15s、delay_sec=3.1）。若未来恢复小额配额，须显式下调 domestic_ratio。",
+      "tier_weight": "低优档（academic_paper）：基础权重 0.6；高频/微结构/纯理论再 -0.4。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "paused_stage1",
+      "code_ref": "src/ingest.py:ingest_arxiv / src/source_policy.py:evaluate_overseas_gate"
+    },
+    {
+      "id": "overseas_crossref_api",
+      "name": "海外 Crossref 期刊摘要 API（已暂停）",
+      "category": "overseas_paused",
+      "source_kind": "crossref_abstract",
+      "access_method": "API",
+      "url_or_endpoint": "https://api.crossref.org/works",
+      "compliance_and_rate_limit": "阶段 1 已由 domestic_ratio = 1.0 关闭自动抓取（历史参数：3 并发、间隔 0.45s、429/503 协同退避上限 30s、携带 CROSSREF_MAILTO，仅抓摘要不抓出版商任意 URL）。",
+      "tier_weight": "低优档（academic_paper）：基础权重 0.6；仅含摘要时入库状态为 UNVERIFIED，无法自动晋升绿标。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "paused_stage1",
+      "code_ref": "src/crossref.py:ingest_crossref"
+    },
+    {
+      "id": "overseas_scholar_bibtex",
+      "name": "海外 Google Scholar BibTeX 投递解析（已暂停）",
+      "category": "overseas_paused",
+      "source_kind": "inbox_scholar",
+      "access_method": "Inbox",
+      "url_or_endpoint": "inbox/scholar/*.bib（解析接口：https://api.crossref.org/works）",
+      "compliance_and_rate_limit": "阶段 1 已按海外源暂停策略停用（历史逻辑：仅人工导出 BibTeX 放入 inbox/scholar/，每次最多解析 10 条、间隔 1.1s，严禁直爬 Google Scholar 页面）。",
+      "tier_weight": "低优档（academic_paper）：基础权重 0.6；缺原文 PDF 时为 UNVERIFIED。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "paused_stage1",
+      "code_ref": "src/crossref.py:ingest_bibtex / src/source_policy.py"
+    },
+    {
+      "id": "overseas_bloomberg_inbox",
+      "name": "海外 Bloomberg 资料人工投递通道（已暂停）",
+      "category": "overseas_paused",
+      "source_kind": "inbox_bloomberg",
+      "access_method": "Inbox",
+      "url_or_endpoint": "inbox/bloomberg/",
+      "compliance_and_rate_limit": "阶段 1 按纯国内模式（domestic_ratio = 1.0）暂停优先排期；代码侧仍保留分类识别规则，仅限合法授权材料。",
+      "tier_weight": "低优档（academic_paper/overseas）：基础权重 0.6。",
+      "yield_stats": {
+        "green_count": null,
+        "repro_rate": null,
+        "last_updated": null,
+        "note": "待生产跑批后回填"
+      },
+      "status": "paused_stage1",
+      "code_ref": "src/source_policy.py / src/ingest.py:ingest_inbox"
+    }
+  ],
+  "mcp_and_external_apis": [
+    {
+      "id": "api_openalex_rest",
+      "name": "OpenAlex REST API",
+      "type": "external_api",
+      "endpoint": "https://api.openalex.org/works",
+      "purpose": "国内高校机构论文（country_code:CN）、6 本中文核心期刊 ISSN 检索、引用滚雪球（citation snowball）与未核验 DOI 全文 OA PDF 升级。",
+      "auth": "免 API Key；通过环境变量 OPENALEX_MAILTO（默认回退 CROSSREF_MAILTO 或 quant-research@agentmatrix.local）写入 User-Agent 与 mailto 进入礼貌池。",
+      "rate_limit": "并发 3、间隔 0.25s、429 共享退避（30s/90s/240s）。",
+      "status": "active"
+    },
+    {
+      "id": "api_eastmoney_report",
+      "name": "东方财富公开研报 API",
+      "type": "external_api",
+      "endpoint": "https://reportapi.eastmoney.com/report/{jg,list}",
+      "purpose": "拉取国内券商金工/策略（qType=2）与行业量化（qType=1）研报元数据列表，再解析 pdf.dfcfw.com 公开 PDF。",
+      "auth": "公开接口，无密钥/Token 鉴权（仅常规 User-Agent）。",
+      "rate_limit": "主机间隔 0.25s（pdf.dfcfw.com 0.06s），遇 403/429 立即熔断停页。",
+      "status": "active"
+    },
+    {
+      "id": "api_arxiv_export",
+      "name": "arXiv Export Atom API & PDF",
+      "type": "external_api",
+      "endpoint": "https://export.arxiv.org/api/query",
+      "purpose": "检索 q-fin 预印本及下载开放获取 PDF。阶段 1 仅保留中国/A股主题（cn_arxiv），暂停海外通用抓取。",
+      "auth": "公开接口，无密钥鉴权（携带说明性 User-Agent）。",
+      "rate_limit": "并发 2、export.arxiv.org 间隔 1.8s、PDF 下载间隔 0.15s。",
+      "status": "active_cn_only"
+    },
+    {
+      "id": "api_crossref_rest",
+      "name": "Crossref REST API",
+      "type": "external_api",
+      "endpoint": "https://api.crossref.org/works",
+      "purpose": "海外期刊摘要检索及 Scholar BibTeX DOI/标题反查。",
+      "auth": "免 API Key；通过环境变量 CROSSREF_MAILTO 进入礼貌池。",
+      "rate_limit": "并发 3、间隔 0.45s、429/503 协同退避上限 30s。",
+      "status": "paused_stage1"
+    },
+    {
+      "id": "api_odl_hybrid_http",
+      "name": "本地/远程 ODL Hybrid HTTP 推理服务",
+      "type": "local_or_internal_service",
+      "endpoint": "http://127.0.0.1:5002（配置项 pdf_parser.odl_hybrid_url）",
+      "purpose": "对路由选出的高价值公式页（默认 <=3 页）与关键表格页（默认 <=1 页）调用 docling-fast + CodeFormulaV2 FP32 + TableFormer 做 LaTeX 公式与 Markdown 表格精修，结果按 SHA-256 缓存，不可用时自动降级回 PyMuPDF。",
+      "auth": "仅绑定本地回环或受控内网，无公网暴露，无外部 API Key。",
+      "rate_limit": "信号量串行（odl_max_concurrency=1），单次超时 600s，防 4C8G 宿主 OOM。",
+      "status": "deployed_optional_off_in_example"
+    },
+    {
+      "id": "api_company_auto_llm",
+      "name": "company-auto OpenAI 兼容推理接口",
+      "type": "internal_llm_api",
+      "endpoint": "https://<COMPANY_HOST>/v1（占位符，实际地址仅存本地 config.json）",
+      "purpose": "主力因子公式与 18 列元数据抽取模型；内置 512k 上下文防 OOM 守卫、180s 超时快切紧凑模式（输出上限 4096），绝不自动切换至未授权外部接口。",
+      "auth": "Bearer API Key（环境变量 LOCAL_DEEPSEEK_1214_KEY 或本地忽略文件 config.json，严禁提交仓库或公开文档）。",
+      "rate_limit": "默认配置并发上限 50，超时 180s，重试策略按 config.json。",
+      "status": "active"
+    },
+    {
+      "id": "api_deepseek_official",
+      "name": "DeepSeek 官方 OpenAI 兼容 API（备选/对照）",
+      "type": "external_llm_api",
+      "endpoint": "https://api.deepseek.com/v1（model: deepseek-flash / deepseek-chat）",
+      "purpose": "基准评测对照与授权备用抽取后端。",
+      "auth": "Bearer API Key（环境变量 DEEPSEEK_API_KEY，仅存本地 config.json）。",
+      "rate_limit": "受预算熔断守卫控制（默认 budget.max_cost_rmb=100、max_total_tokens=60000000，按实际配置调整）。",
+      "status": "standby"
+    },
+    {
+      "id": "api_factor_lab_quant",
+      "name": "Factor Lab Quant API / 因子验证器接口（规划中）",
+      "type": "planned_internal_api",
+      "endpoint": "http://127.0.0.1:<PORT>/factor-db/（启动命令：python -m research_core.factor_db.api）",
+      "purpose": "连接真实截面数据（如 Quant API v2 factor_monthly / RQData）与九道验真流程，实现 L2/L3 面板去重及因子信任等级 C→B→A→S 晋升。",
+      "auth": "环境变量 FACTOR_LAB_QUANT_API_TOKEN（待联调分配，严禁写入仓库）。",
+      "rate_limit": "待联调阶段确认。",
+      "status": "planned"
+    },
+    {
+      "id": "mcp_office_viewer",
+      "name": "office-viewer_office MCP",
+      "type": "workspace_mcp",
+      "endpoint": "local MCP server: office-viewer_office",
+      "purpose": "读取、创建、编辑与预览本地 .docx/.doc/.xlsx/.xls/.csv/.pptx 文档（如周报、元数据表、调研汇报）。",
+      "auth": "本地宿主挂载，无需外部 API Key。",
+      "rate_limit": "本地进程内调用。",
+      "status": "active"
+    },
+    {
+      "id": "mcp_scientific_citations",
+      "name": "scientific-literature_citations_viewer_mcp",
+      "type": "workspace_mcp",
+      "endpoint": "local MCP server: scientific-literature_citations_viewer_mcp",
+      "purpose": "学术文献引用审计与原文事实核查结果查看（get_state / load_audit）。",
+      "auth": "本地宿主挂载，无需外部 API Key。",
+      "rate_limit": "本地进程内调用。",
+      "status": "active"
+    },
+    {
+      "id": "mcp_scientific_dataset",
+      "name": "scientific-literature_dataset_viewer",
+      "type": "workspace_mcp",
+      "endpoint": "local MCP server: scientific-literature_dataset_viewer",
+      "purpose": "学术文献结构化数据集整理进度跟踪与表格查看（open_run / get_progress / get_state / set_view / update_run / clear_run）。",
+      "auth": "本地宿主挂载，无需外部 API Key。",
+      "rate_limit": "本地进程内调用。",
+      "status": "active"
+    },
+    {
+      "id": "mcp_agy_fast",
+      "name": "agy-fast_fast MCP",
+      "type": "workspace_mcp",
+      "endpoint": "local MCP server: agy-fast_fast",
+      "purpose": "工程研发提效工具（批量代码搜索、轮廓提取、原子多文件编辑与并发校验命令）。",
+      "auth": "本地宿主挂载，无需外部 API Key。",
+      "rate_limit": "本地进程内调用。",
+      "status": "active"
+    },
+    {
+      "id": "mcp_context_viewer",
+      "name": "context-viewer_host MCP",
+      "type": "workspace_mcp",
+      "endpoint": "local MCP server: context-viewer_host",
+      "purpose": "宿主上下文占用诊断与可视化辅助。",
+      "auth": "本地宿主挂载，无需外部 API Key。",
+      "rate_limit": "本地进程内调用。",
+      "status": "active"
+    },
+    {
+      "id": "mcp_agy_meme",
+      "name": "agy-meme_stickers MCP",
+      "type": "workspace_mcp",
+      "endpoint": "local MCP server: agy-meme_stickers",
+      "purpose": "交互表情图库管理（非量化挖掘主链路组件）。",
+      "auth": "本地宿主挂载，无需外部 API Key。",
+      "rate_limit": "本地进程内调用。",
+      "status": "active_non_pipeline"
+    }
+  ]
+}

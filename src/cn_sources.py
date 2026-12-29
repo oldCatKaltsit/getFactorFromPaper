@@ -10,10 +10,9 @@ from urllib.robotparser import RobotFileParser
 
 from bs4 import BeautifulSoup
 
-from .article_filter import classify_article_metadata
 from .db import sha256_bytes, sha256_text
-from .reports_feed import cn_direct_then_proxy_read
-from .source_policy import article_fields
+from .reports_feed import cn_direct_then_proxy_read, matches_cn_metadata
+from .source_policy import ETF_TOPIC, HUANIAN, article_fields
 
 CN_INBOX_CHANNELS = ("simuwang", "howbuy", "huanian", "industry_quant")
 LISTS = {
@@ -22,7 +21,9 @@ LISTS = {
 }
 HOWBUY_CATEGORIES = ("c/1.htm", "c/31.htm", "c/41.htm")
 AGENT = "FactorResearchBot"
-TOPIC = re.compile(r"量化|因子|选股|中低频|轮动|量价|基本面|超额收益|指增|指数增强|金融工程|股息策略|华年私募")
+TOPIC = re.compile(
+    r"量化|因子|选股|中低频|轮动|量价|基本面|超额收益|指增|指数增强|金融工程|股息策略|"
+    + HUANIAN.pattern + "|" + ETF_TOPIC.pattern, re.I)
 BLOCKED = re.compile(r"请先登录|登录后(查看|阅读)|访问频繁|安全验证|滑动验证|输入验证码|captcha|access denied", re.I)
 
 
@@ -80,7 +81,7 @@ def _links(soup, listing):
         if (
             not TOPIC.search(title)
             or re.search("高频|微结构|做市|招聘", title)
-            or not classify_article_metadata(title, source_kind="cn_industry").keep
+            or not matches_cn_metadata(title, "cn_industry")
         ):
             continue
         url = _news_url(listing, anchor["href"])
@@ -161,7 +162,7 @@ def ingest_cn_industry_sources(store, download_dir, cfg, *, on_progress=None) ->
                     continue
                 date = re.search(r"20\d\d[-/年]\d{1,2}[-/月]\d{1,2}", page.get_text(" ", strip=True))
                 published = date.group() if date else ""
-                kind = "cn_huanian" if "华年私募" in title else "cn_" + channel
+                kind = "cn_huanian" if HUANIAN.search(title) else "cn_" + channel
                 raw = (f"Title: {title}\nInstitution: {institution}\nSource: {channel}\n"
                        f"URL: {url}\nDate: {published}\n\n{content}").encode("utf-8")
                 folder.mkdir(parents=True, exist_ok=True)

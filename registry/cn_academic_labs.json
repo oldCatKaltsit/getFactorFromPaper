@@ -1,0 +1,508 @@
+{
+  "metadata": {
+    "generated_at": "2026-12-28",
+    "source": "OpenAlex works and authors",
+    "from_year": 2019,
+    "to_year": 2026,
+    "min_works": 2,
+    "per_school": 100,
+    "subfields": "primary_topic.subfield.id:subfields/2003|subfields/2002|subfields/1702",
+    "title_and_abstract.search": "\"A-share\" OR \"CSI 300\" OR \"stock selection\" OR \"alpha factor\" OR \"factor model\" OR \"factor investing\" OR \"asset pricing\" OR \"stock return\" OR \"return predictability\" OR \"ETF\" OR \"exchange traded fund\" OR 量化选股 OR 多因子 OR 资产定价 OR 股票收益",
+    "selection": "同校署名，按作品 ID 和规范化标题去重，标题摘要须通过 _FINANCE、_NOISE 与量化主题筛选，剔除债券、加密货币、综述等标题，每位作者至少一篇在标题摘要中提及中国市场。满足篇数且跨年，或不同论文有不同的校内合著者组合（至少两位合著者）。合著变化仅为接力线索，不推断师生关系。按作者保留篇数最多的机构，另经 OpenAlex authors 核验作者、机构及重合年份，按最近发文年份降序排列。",
+    "institution_correction": "OpenAlex institutions: I182707071 = Ludong University, I137867983 = Central University of Finance and Economics.",
+    "schools": {
+      "I99065089": {
+        "name": "清华大学",
+        "works_sampled": 100,
+        "candidates": 0
+      },
+      "I20231570": {
+        "name": "北京大学",
+        "works_sampled": 96,
+        "candidates": 1
+      },
+      "I183067930": {
+        "name": "上海交通大学",
+        "works_sampled": 70,
+        "candidates": 2
+      },
+      "I24943067": {
+        "name": "复旦大学",
+        "works_sampled": 77,
+        "candidates": 1
+      },
+      "I126520041": {
+        "name": "中国科学技术大学",
+        "works_sampled": 31,
+        "candidates": 1
+      },
+      "I76130692": {
+        "name": "浙江大学",
+        "works_sampled": 64,
+        "candidates": 3
+      },
+      "I78988378": {
+        "name": "中国人民大学",
+        "works_sampled": 100,
+        "candidates": 3
+      },
+      "I181679659": {
+        "name": "上海财经大学",
+        "works_sampled": 100,
+        "candidates": 0
+      },
+      "I137867983": {
+        "name": "中央财经大学",
+        "works_sampled": 100,
+        "candidates": 5
+      },
+      "I191208505": {
+        "name": "厦门大学",
+        "works_sampled": 82,
+        "candidates": 1
+      }
+    },
+    "unverified_author_ids": []
+  },
+  "labs": [
+    {
+      "author_id": "A5039820157",
+      "author_name": "Zongxin Qian",
+      "institution_id": "I78988378",
+      "institution_name": "中国人民大学",
+      "works_count": 2,
+      "active_years": [
+        2019,
+        2026
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "Macro Risk Premia and Stock Returns: An Open Economy Dynamic Stochastic General Equilibrium Approach",
+        "The Aumann-Serrano risk factor and asset pricing: evidence from the Chinese A-share market"
+      ],
+      "sample_work_ids": [
+        "W7212367105",
+        "W2945811365"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5100417962",
+      "author_name": "Qiang Ye",
+      "institution_id": "I126520041",
+      "institution_name": "中国科学技术大学",
+      "works_count": 2,
+      "active_years": [
+        2023,
+        2026
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "LLM-Based Pure Management Sentiment in Earnings Communication Conferences and Stock Returns",
+        "It Depends On When You Search"
+      ],
+      "sample_work_ids": [
+        "W7226004084",
+        "W4371779606"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5003776111",
+      "author_name": "Chunyang Zhou",
+      "institution_id": "I183067930",
+      "institution_name": "上海交通大学",
+      "works_count": 3,
+      "active_years": [
+        2021,
+        2025
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5100580811",
+          "author_name": "Shunwei Zhu"
+        },
+        {
+          "author_id": "A5103174302",
+          "author_name": "Aoran Zhang"
+        }
+      ],
+      "sample_titles": [
+        "Systematic Risk Factors in China's Stock Market: A High‐Frequency PCA Approach",
+        "Market Crash Risk and the Cross‐Section of Stock Returns: Evidence in China",
+        "Delta-hedged gains of SSE 50 ETF options"
+      ],
+      "sample_work_ids": [
+        "W4413876791",
+        "W4409150255",
+        "W3193070441"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5012433085",
+      "author_name": "Xuankai Zhao",
+      "institution_id": "I137867983",
+      "institution_name": "中央财经大学",
+      "works_count": 2,
+      "active_years": [
+        2021,
+        2025
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "Unveiling low productivity premium: A tale from emerging market",
+        "Media-based investor sentiment and stock returns: a textual analysis based on newspapers"
+      ],
+      "sample_work_ids": [
+        "W4412433120",
+        "W3198023632"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5031672659",
+      "author_name": "Yifeng Zhu",
+      "institution_id": "I137867983",
+      "institution_name": "中央财经大学",
+      "works_count": 2,
+      "active_years": [
+        2019,
+        2025
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "Salience theory based factors in China",
+        "Stock Return Asymmetry: Beyond Skewness"
+      ],
+      "sample_work_ids": [
+        "W4410236287",
+        "W3121748932"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5051166273",
+      "author_name": "Yonghong Long",
+      "institution_id": "I78988378",
+      "institution_name": "中国人民大学",
+      "works_count": 2,
+      "active_years": [
+        2022,
+        2024
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5015909970",
+          "author_name": "Siyang Peng"
+        },
+        {
+          "author_id": "A5037616939",
+          "author_name": "Shaojun Guo"
+        },
+        {
+          "author_id": "A5065463717",
+          "author_name": "Hong Yin"
+        }
+      ],
+      "sample_titles": [
+        "An Advanced Time-Varying Capital Asset Pricing Model via Heterogeneous Autoregressive Framework: Evidence from the Chinese Stock Market",
+        "Large dimensional portfolio allocation based on a mixed frequency dynamic factor model"
+      ],
+      "sample_work_ids": [
+        "W4405809824",
+        "W4210808036"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5120993960",
+      "author_name": "Zhitao Xiong",
+      "institution_id": "I191208505",
+      "institution_name": "厦门大学",
+      "works_count": 2,
+      "active_years": [
+        2024
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5082612395",
+          "author_name": "Ming Gu"
+        },
+        {
+          "author_id": "A5111146785",
+          "author_name": "Hang Cai"
+        }
+      ],
+      "sample_titles": [
+        "Dissecting the lottery‐like anomaly: Evidence from China",
+        "Corporate information preference and stock return volatility"
+      ],
+      "sample_work_ids": [
+        "W4403770600",
+        "W4393355429"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5100377951",
+      "author_name": "Yiming Wang",
+      "institution_id": "I20231570",
+      "institution_name": "北京大学",
+      "works_count": 3,
+      "active_years": [
+        2022,
+        2023
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5000879438",
+          "author_name": "Shuiyang Pan"
+        },
+        {
+          "author_id": "A5029260513",
+          "author_name": "Yu Yan"
+        },
+        {
+          "author_id": "A5049366822",
+          "author_name": "Yongguang Zhou"
+        }
+      ],
+      "sample_titles": [
+        "Nonlinear asset pricing in Chinese stock market: A deep learning approach",
+        "Effects of market liquidity on price dynamics in a heterogeneous belief model",
+        "Asset Pricing Model Based on Fractional Brownian Motion"
+      ],
+      "sample_work_ids": [
+        "W4360862144",
+        "W4285900199",
+        "W4211228827"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5029850941",
+      "author_name": "Xingguo Luo",
+      "institution_id": "I76130692",
+      "institution_name": "浙江大学",
+      "works_count": 2,
+      "active_years": [
+        2019,
+        2023
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5069137046",
+          "author_name": "Chuxin Ye"
+        },
+        {
+          "author_id": "A5102099743",
+          "author_name": "Xiaoli Yu"
+        }
+      ],
+      "sample_titles": [
+        "Price monotonicity violations during stock market crashes: Evidence from the SSE 50 ETF options market",
+        "Volatility index and the return–volatility relation: Intraday evidence from Chinese options market"
+      ],
+      "sample_work_ids": [
+        "W4390193826",
+        "W2944715417"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5038695632",
+      "author_name": "Yuanyang Teng",
+      "institution_id": "I76130692",
+      "institution_name": "浙江大学",
+      "works_count": 2,
+      "active_years": [
+        2021,
+        2023
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "The Fama–French Five-Factor Model with Hurst Exponents Compared with Machine Learning Methods",
+        "Is the Long Memory Factor Important for Extending the Fama and French Five-Factor Model: Evidence from China"
+      ],
+      "sample_work_ids": [
+        "W4383262862",
+        "W3174325625"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5076770079",
+      "author_name": "Fuwei Jiang",
+      "institution_id": "I137867983",
+      "institution_name": "中央财经大学",
+      "works_count": 2,
+      "active_years": [
+        2022,
+        2023
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "Weather Sentiment Index and Stock Return Predictability: Evidence from China",
+        "Timing the factor zoo via deep learning: Evidence from China"
+      ],
+      "sample_work_ids": [
+        "W4367849571",
+        "W4312073436"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5083092499",
+      "author_name": "Christine X. Jiang",
+      "institution_id": "I24943067",
+      "institution_name": "复旦大学",
+      "works_count": 2,
+      "active_years": [
+        2021,
+        2023
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "The effect of liquidity and arbitrage on the price efficiency of Chinese ETFs",
+        "Active Trading in ETFs: The Role of High-Frequency Algorithmic Trading"
+      ],
+      "sample_work_ids": [
+        "W4384300430",
+        "W3135399589"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5011970404",
+      "author_name": "Wenfeng Wu",
+      "institution_id": "I183067930",
+      "institution_name": "上海交通大学",
+      "works_count": 2,
+      "active_years": [
+        2019,
+        2022
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "Difference of opinion among investors versus analysts",
+        "Are margin traders informed?"
+      ],
+      "sample_work_ids": [
+        "W4282975356",
+        "W2990203347"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5068807303",
+      "author_name": "Muhammad Usman Arshad",
+      "institution_id": "I137867983",
+      "institution_name": "中央财经大学",
+      "works_count": 3,
+      "active_years": [
+        2020,
+        2021
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "The relevance of earning‐to‐price and ROE predictability for explaining Shenzhen stock exchange (SZSE), returns in China: A dynamic panel data approach",
+        "Forecasted E/P Ratio and ROE: Shanghai Stock Exchange (SSE), China",
+        "The relevance of financial and economic informational environment: evidence from South Asian markets"
+      ],
+      "sample_work_ids": [
+        "W3175071053",
+        "W3171827249",
+        "W3093443927"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5078781007",
+      "author_name": "Yang Zhao",
+      "institution_id": "I137867983",
+      "institution_name": "中央财经大学",
+      "works_count": 4,
+      "active_years": [
+        2019,
+        2020
+      ],
+      "relay_coauthors": [],
+      "sample_titles": [
+        "Do ETF flows increase market efficiency? Evidence from China",
+        "The heterogeneous volume-volatility relations in the exchange-traded fund market: Evidence from China",
+        "The Term Structure of Option-Implied Volatility and Future Realized Volatility"
+      ],
+      "sample_work_ids": [
+        "W3040728124",
+        "W2989881789",
+        "W2950453944"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5012010918",
+      "author_name": "Jianhua Gang",
+      "institution_id": "I78988378",
+      "institution_name": "中国人民大学",
+      "works_count": 2,
+      "active_years": [
+        2019,
+        2020
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5039820157",
+          "author_name": "Zongxin Qian"
+        },
+        {
+          "author_id": "A5099039221",
+          "author_name": "Ke Song"
+        }
+      ],
+      "sample_titles": [
+        "Index volatility and the put-call ratio: a tale of three markets",
+        "The Aumann-Serrano risk factor and asset pricing: evidence from the Chinese A-share market"
+      ],
+      "sample_work_ids": [
+        "W3093590376",
+        "W2945811365"
+      ],
+      "priority_weight": 2.2
+    },
+    {
+      "author_id": "A5102795650",
+      "author_name": "Yuexiang Jiang",
+      "institution_id": "I76130692",
+      "institution_name": "浙江大学",
+      "works_count": 2,
+      "active_years": [
+        2019,
+        2020
+      ],
+      "relay_coauthors": [
+        {
+          "author_id": "A5045619953",
+          "author_name": "Muhammad Usman Khurram"
+        },
+        {
+          "author_id": "A5077359878",
+          "author_name": "Fahad Ali"
+        },
+        {
+          "author_id": "A5087645788",
+          "author_name": "Huaigang Long"
+        }
+      ],
+      "sample_titles": [
+        "Price nonsynchronicity, idiosyncratic risk, and expected stock returns in China",
+        "The Five-Factor Asset Pricing Model Tests and Profitability and Investment Premiums: Evidence from Pakistan"
+      ],
+      "sample_work_ids": [
+        "W3008994964",
+        "W2972816666"
+      ],
+      "priority_weight": 2.2
+    }
+  ]
+}

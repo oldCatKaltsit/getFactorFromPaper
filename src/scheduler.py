@@ -167,7 +167,10 @@ class Scheduler:
         self._region_refresh = 0.0
         self._today = {}
         self._search_settings = None
-        self.overseas_gate: dict = {"allow_overseas": True, "allowed_overseas": 2, "today_cn": 0, "today_overseas": 0, "reason": ""}
+        ratio = float(settings.get('domestic_ratio', 0.9))
+        self.overseas_gate = evaluate_overseas_gate(0, 0, 1.0 if ratio >= 0.99 else ratio,
+                                                    burst_cap=int(settings.get('overseas_burst_cap', 2)))
+        self.overseas_gate['starvation_relief'] = False
         self._last_pages_push = 0.0
         self._last_pages_sig: tuple[int, int] | None = None
         self._pages_push_thread: threading.Thread | None = None
@@ -228,7 +231,7 @@ class Scheduler:
             'max_backlog', 'crossref_results', 'report_downloads', 'report_hour',
             'daily_rmb', 'daily_tokens', 'domestic_ratio', 'cn_sources_enabled',
             'academic_weight', 'cn_academic_enabled', 'sina_reports_enabled',
-            'cn_academic_require_pdf', 'cn_arxiv_enabled',
+            'cn_academic_require_pdf', 'cn_lab_watchlist_enabled', 'cn_arxiv_enabled',
             'eastmoney_api_enabled', 'strict_evidence', 'overseas_burst_cap', 'cn_max_per_site',
             'pages_auto_push', 'pages_push_interval_min',
         ):
@@ -401,7 +404,8 @@ class Scheduler:
             "cn_sources": "国内私募与基金研究", "inbox": "扫描本地收件箱", "scholar_bib": "解析 Scholar BibTeX",
             "eastmoney": "东财研报周索引", "eastmoney_api": "东财金工策略研报",
             "eastmoney_api_2": "东财行业量化研报", "cn_arxiv": "arXiv 中国市场研究",
-            "sina_reports": "新浪财经公开研报", "cn_journal": "国内金融核心期刊",
+            "sina_reports": "新浪财经公开研报", "sina_latest": "新浪财经最新研报", "cn_journal": "国内金融核心期刊",
+            "cn_lab_watchlist": "国内高校持续研究课题组",
             "cn_snowball": "文献引用雪球追踪", "catalog": "检索文献目录",
             "latest": "arXiv 最新论文", "history": "arXiv 历史论文",
             "arxiv": "arXiv 全文检索", "unverified": "补全待核验论文全文",
@@ -482,6 +486,7 @@ class Scheduler:
         s = self.state
         now = time.time()
         ratio = float(cfg.get('domestic_ratio', 0.9))
+        domestic_only = ratio >= 0.99
         ids = build_scout_ids(self._effective_scouts, ratio)
         downloads = self.folder / 'downloads'
         local = 'scout-local' if 'scout-local' in ids else ids[0]
@@ -494,7 +499,7 @@ class Scheduler:
 
         def _run_local(agent=local):
             self._scout_step('inbox', lambda: ingest_inbox(self.store, self.inbox), agent_id=agent)
-            if (not streaming and not self.offline and ratio < 0.99
+            if (not streaming and not self.offline and not domestic_only
                     and self.overseas_gate['allow_overseas'] and now >= s.get('next_bib', 0)):
                 if not self._scout_step('scholar_bib', lambda: ingest_bibtex(
                         self.store, downloads / 'crossref', self.inbox), agent_id=local):
@@ -502,20 +507,20 @@ class Scheduler:
                         s['next_bib'] = time.time() + self.retry_after
 
         tasks = {'inbox': _run_local}
-        if self.offline or pending >= cfg['max_backlog'] or (not refill and now < s.get('next_search', 0)):
-            return tasks
-
-        if not streaming or now >= self._region_refresh:
+        local_only = self.offline or pending >= cfg['max_backlog'] or (not refill and now < s.get('next_search', 0))
+        if not local_only and (not streaming or now >= self._region_refresh):
             self._today = self.store.region_stats()['today']
             self._region_refresh = now + 1.0
         today = self._today
-        gate = evaluate_overseas_gate(today['cn'], today['overseas'], 1.0 if ratio >= 0.99 else ratio,
+        gate = evaluate_overseas_gate(today.get('cn', 0), today.get('overseas', 0), 1.0 if domestic_only else ratio,
                                       burst_cap=int(cfg.get('overseas_burst_cap', 2)))
         with self._lock:
-            if streaming:
-                relief = pending < 20 or (pending < 40 and self.overseas_gate.get('starvation_relief', False))
-                gate['starvation_relief'] = ratio < 0.99 and not gate['allow_overseas'] and relief
+            relief = pending < 20 or (pending < 40 and self.overseas_gate.get('starvation_relief', False))
+            gate['starvation_relief'] = (streaming and not local_only and not domestic_only
+                                         and not gate['allow_overseas'] and relief)
             self.overseas_gate = gate
+        if local_only:
+            return tasks
 
         def due(key):
             return refill or now >= s.get(key, 0)
@@ -551,35 +556,46 @@ class Scheduler:
             from .reports_feed import ingest_eastmoney_api
             primary = qtype == 2
             key = 'em_api_page' if primary else 'em_api_page_2'
-            em_page = _claim_page(key, 300)
+            depth = 600 if primary else 1200
+            step_name = 'eastmoney_api' if primary else 'eastmoney_api_2'
+            em_page = _claim_page(key, depth)
             # 70% history pagination + 30% page 1 latest increment
             page = 1 if not streaming and em_page % 3 == 0 else em_page
             ok = self._scout_step(
-                'eastmoney_api' if primary else 'eastmoney_api_2',
+                step_name,
                 lambda: ingest_eastmoney_api(self.store, downloads / 'eastmoney', cfg,
                                              page=page, qtype=qtype, on_progress=self.progress),
                 f"{'策略金工' if primary else '行业量化'}第 {page} 页",
                 agent_id=agent or (em_agent if primary else 'scout-eastmoney-2'),
             )
-            if ok and not streaming:
-                with self._lock:
-                    s[key] = em_page % 300 + 1
+            with self._lock:
+                res = self.result.get(step_name) or {}
+                if ok and page > 1 and res.get('received') == 0:
+                    s[key] = 1
+                elif ok and not streaming:
+                    s[key] = em_page % depth + 1
 
-        def _run_sina(agent='scout-sina' if 'scout-sina' in ids else em_agent):
+        def _run_sina(agent='scout-sina' if 'scout-sina' in ids else em_agent, *, kind='strategy'):
             from .reports_feed import ingest_sina_reports
-            sp = _claim_page('sina_page', 200)
+            page_key = 'sina_page' if kind == 'strategy' else 'sina_latest_page'
+            step_name = 'sina_reports' if kind == 'strategy' else 'sina_latest'
+            sp = _claim_page(page_key, 200)
             page = 1 if not streaming and sp % 3 == 0 else sp
             ok = self._scout_step(
-                'sina_reports',
+                step_name,
                 lambda: ingest_sina_reports(self.store, downloads / 'sina', cfg, page=page,
                                             max_articles=max(4, min(12, int(cfg.get('report_downloads') or 8))),
-                                            on_progress=self.progress),
-                f"策略公开研报第 {page} 页", agent_id=agent,
+                                            kind=kind, on_progress=self.progress),
+                f"{'策略' if kind == 'strategy' else '最新'}公开研报第 {page} 页", agent_id=agent,
             )
             with self._lock:
-                if ok and not streaming:
-                    s['sina_page'] = sp % 200 + 1
-                s['next_sina'] = time.time() + (period if ok else self.retry_after)
+                res = self.result.get(step_name) or {}
+                if ok and page > 1 and res.get('received') == 0:
+                    s[page_key] = 1
+                elif ok and not streaming:
+                    s[page_key] = sp % 200 + 1
+                if kind == 'strategy':
+                    s['next_sina'] = time.time() + (period if ok else self.retry_after)
 
         def _run_cn_arxiv(agent='scout-cn-arxiv'):
             from .ingest import ingest_cn_arxiv
@@ -595,8 +611,11 @@ class Scheduler:
                                                     start=offset, max_results=size, on_progress=self.progress, **kwargs),
                 f"偏移 {offset}", agent_id=agent,
             )
-            if ok and not streaming:
-                with self._lock:
+            with self._lock:
+                res = self.result.get('cn_arxiv') or {}
+                if ok and offset > 0 and res.get('received') == 0:
+                    s['cn_arxiv_offset'] = 0
+                elif ok and not streaming:
                     s['cn_arxiv_offset'] = (offset + size) % (size * max(1, cfg['history_pages']))
 
         def _run_academic(name, agent, journal):
@@ -622,12 +641,23 @@ class Scheduler:
                 ), f"{kw} · 第 {page} 页", agent_id=agent,
             )
 
+        def _run_lab(labs, agent=None):
+            with self._lock:
+                idx = int(s.get('cn_lab_idx', 0)) % len(labs)
+                lab = labs[idx]
+                s['cn_lab_idx'] = (idx + 1) % len(labs)
+            detail = f"{lab.get('institution_name', '')} · {lab.get('author_name') or lab['author_id']}"
+            return self._scout_step('cn_lab_watchlist', lambda: cn_academic.ingest_cn_lab_watchlist(
+                self.store, downloads / 'cn_academic', lab=lab,
+                require_pdf=bool(cfg.get('cn_academic_require_pdf', True)),
+                on_progress=self.progress), detail, agent_id=agent or 'scout-cn_lab_watchlist')
+
         def _run_snowball(agent=None):
             from .cn_academic import ingest_citation_snowball
             self._scout_step('cn_snowball', lambda: ingest_citation_snowball(
                 self.store, downloads / 'cn_academic', max_refs=5,
                 require_pdf=bool(cfg.get('cn_academic_require_pdf', True)),
-                on_progress=self.progress),
+                on_progress=self.progress, domestic_only=domestic_only),
                 "高价值种子 1 层引用扩展", agent_id=agent or ('scout-snowball' if 'scout-snowball' in ids else academic[-1]))
             with self._lock:
                 s['next_snowball'] = time.time() + max(3600, period * 4)
@@ -702,7 +732,8 @@ class Scheduler:
 
         def _run_upgrade(agent='scout-unverified-1'):
             return self._scout_step('unverified', lambda: cn_academic.upgrade_unverified_articles(
-                self.store, downloads / 'upgrades', on_progress=self.progress), agent_id=agent)
+                self.store, downloads / 'upgrades', on_progress=self.progress,
+                domestic_only=domestic_only), agent_id=agent)
 
         if streaming:
             tasks['unverified'] = _run_upgrade
@@ -721,16 +752,22 @@ class Scheduler:
                     tasks['eastmoney_api_2'] = partial(_run_eastmoney, 1)
             if cfg.get('sina_reports_enabled', True) and int(cfg.get('report_downloads', 0)) > 0 and due('next_sina'):
                 tasks['sina_reports'] = _run_sina
+                if (streaming or 'scout-sina-2' in ids) and cfg.get('sina_latest_enabled', True):
+                    tasks['sina_latest'] = partial(_run_sina, kind='lastest')
         if (streaming or 'scout-cn-arxiv' in ids) and cfg.get('cn_arxiv_enabled', True):
             tasks['cn_arxiv'] = _run_cn_arxiv
         if cfg.get('cn_academic_enabled', False):
             academic = [sid for sid in ids if sid.startswith('scout-cn_academic')] or [em_agent]
             if due('next_cn_acad'):
+                if cfg.get('cn_lab_watchlist_enabled', True):
+                    labs = cn_academic.load_cn_academic_labs()
+                    if labs:
+                        tasks['cn_lab_watchlist'] = partial(_run_lab, labs)
+                if streaming or 'scout-cn_journal' in ids:
+                    tasks['cn_journal'] = partial(_run_academic, 'cn_journal', agent='scout-cn_journal', journal=True)
                 for idx, agent in enumerate(academic):
                     name = 'cn_academic' if idx == 0 else f'cn_academic_{idx + 1}'
                     tasks[name] = partial(_run_academic, name, agent=agent, journal=False)
-                if streaming or 'scout-cn_journal' in ids:
-                    tasks['cn_journal'] = partial(_run_academic, 'cn_journal', agent='scout-cn_journal', journal=True)
             if now >= s.get('next_snowball', 0):
                 tasks['cn_snowball'] = _run_snowball
         if count and ((streaming and keys) or (not streaming and now >= s.get('rate_limited_until', 0))):
@@ -788,7 +825,7 @@ class Scheduler:
 
     def _claim_next_scout_shard(self, slot_id: str, tasks, counts, limits, due, elastic_limits=None):
         names = list(tasks)
-        openalex = ('cn_academic', 'cn_journal', 'cn_snowball')
+        openalex = ('cn_academic', 'cn_journal', 'cn_snowball', 'cn_lab_watchlist')
         now = time.time()
         passes = (limits,) if not elastic_limits else (limits, elastic_limits)
         with self._lock:
@@ -866,7 +903,8 @@ class Scheduler:
                         reports = max(6, workers // 4)
                         upgrades = max(4, workers // 6)
                         if 'unverified' in tasks and time.monotonic() >= next_upgrade_check:
-                            candidates = cn_academic._upgrade_candidates(self.store, 8 * upgrades)
+                            candidates = cn_academic._upgrade_candidates(
+                                self.store, 8 * upgrades, domestic_only=ratio >= 0.99)
                             upgrade_slots = (len(candidates) + 7) // 8
                             next_upgrade_check = time.monotonic() + 1.0
                         limits = {

@@ -1,0 +1,31 @@
+[Unit]
+Description=OpenDataLoader-PDF Hybrid Server (Docling CodeFormulaV2 FP32 + TableFormer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/quantparaMining/agentParaSearch
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+Environment=FORMULA_FP32=1
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=HF_HOME=/opt/quantparaMining/odl-hf
+Environment=HF_HUB_OFFLINE=1
+Environment=OMP_NUM_THREADS=4
+Environment=DOCLING_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=RAYON_NUM_THREADS=4
+Environment=TOKENIZERS_PARALLELISM=false
+ExecStart=/opt/quantparaMining/odl-venv/bin/python -u /opt/quantparaMining/agentParaSearch/scripts/odl_hybrid_server.py --host 127.0.0.1 --port 5002 --device cpu --enrich-formula --no-ocr
+Restart=on-failure
+RestartSec=5
+MemoryHigh=5500M
+MemoryMax=6500M
+StandardOutput=append:/opt/quantparaMining/agentParaSearch/runs/odl_hybrid.log
+StandardError=append:/opt/quantparaMining/agentParaSearch/runs/odl_hybrid.log
+
+[Install]
+WantedBy=multi-user.target

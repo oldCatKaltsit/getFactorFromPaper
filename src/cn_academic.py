@@ -16,6 +16,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 
+from . import PACKAGE_ROOT
 from .article_filter import classify_article_metadata, is_abstract_only_record
 from .db import sha256_bytes, sha256_text
 
@@ -33,6 +34,8 @@ CN_TOP_JOURNAL_ISSNS: tuple[str, ...] = (
 )
 
 _WORKS = "https://api.openalex.org/works"
+CN_SUBFIELDS = "primary_topic.subfield.id:subfields/2003|subfields/2002|subfields/1702"
+LAB_PRIORITY = 2.2
 _FIELDS = ("id,doi,title,publication_date,abstract_inverted_index,open_access,"
            "primary_location,best_oa_location,locations,authorships,referenced_works")
 _FINANCE = re.compile(
@@ -46,7 +49,7 @@ _FINANCE = re.compile(
     r"equity (?:return|returns|premium|premia|factor)|expected (?:stock |equity )?returns?|"
     r"return predictability|idiosyncratic volatility|earnings surprise|"
     r"fama[- ](?:french|macbeth)|asset pricing|quantitative (?:investing|investment|trading)|"
-    r"sharpe ratio)\b",
+    r"sharpe ratio|etfs?|exchange[- ]traded funds?)\b",
     re.I,
 )
 _NOISE = re.compile(
@@ -59,6 +62,8 @@ _NOISE = re.compile(
     r"digital transformation|sme development|corporate governance|rural|agriculture|supply chain|"
     r"clinical|patients?|disease|medical|biology|genetic|genome|protein|cancer|cells?|"
     r"geograph\w*|materials?|soil|forest|fish stocks?|livestock|biodiversity|"
+    r"high[- ]frequency|algorithmic trading|limit order book|market microstructure|"
+    r"高频|微结构|做市|"
     r"benchmark for|fineval|mm-fineval)\b",
     re.I,
 )
@@ -104,6 +109,10 @@ def _mailto():
             or "quant-research@agentmatrix.local").strip()
 
 
+def _api_key():
+    return (os.getenv("OPENALEX_API_KEY") or "").strip()
+
+
 def _retry_delay(header, attempt):
     if header:
         try:
@@ -132,7 +141,8 @@ def _paced_read(request, limit, is_api):
                 if is_api and now < _RATE_LIMITED_UNTIL:
                     raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
                 slot = max(now, _NEXT_REQUEST.get(host, 0.0))
-                _NEXT_REQUEST[host] = slot + (0.25 if is_api else 0.05)
+                api_interval = 0.25 if _api_key() else 1.0
+                _NEXT_REQUEST[host] = slot + (api_interval if is_api else 0.05)
             if slot > now:
                 time.sleep(slot - now)
         if is_api and is_openalex_cooling_down():
@@ -151,9 +161,11 @@ def _paced_read(request, limit, is_api):
                 return data
         except HTTPError as exc:
             if is_api and exc.code == 429:
+                header_delay = _retry_delay((exc.headers or {}).get("Retry-After"), 0) if (exc.headers or {}).get("Retry-After") else 0.0
                 with _PACE_LOCK:
                     _CONSECUTIVE_429 += 1
-                    delay = (30, 90, 240)[min(_CONSECUTIVE_429, 3) - 1]
+                    base_delay = (30, 90, 240)[min(_CONSECUTIVE_429, 3) - 1]
+                    delay = min(1800.0, max(float(base_delay), float(header_delay)))
                     _RATE_LIMITED_UNTIL = time.monotonic() + delay
             raise
 
@@ -181,6 +193,9 @@ def _fetch(url, limit):
 
 def _query(path="", **params):
     params.update(mailto=_mailto(), select=_FIELDS)
+    key = _api_key()
+    if key:
+        params["api_key"] = key
     return json.loads(_fetch(_WORKS + path + "?" + urlencode(params), 16_000_000))
 
 
@@ -238,11 +253,13 @@ def _oa_pdf(item):
     return None
 
 
-def _upgrade_candidates(store, limit, *, reserve=False):
+def _upgrade_candidates(store, limit, *, reserve=False, domestic_only: bool = False):
     if limit <= 0:
         return []
     query = """SELECT article_id, work_id FROM articles WHERE status='UNVERIFIED'
                AND (work_id GLOB 'arXiv:?*' OR (work_id GLOB '10.*' AND ?))"""
+    if domestic_only:
+        query += " AND region='cn'"
     candidates = []
     include_doi = not is_openalex_cooling_down()
     with store.transaction() as conn, _UPGRADE_LOCK:
@@ -264,9 +281,9 @@ def _upgrade_candidates(store, limit, *, reserve=False):
 
 
 def upgrade_unverified_articles(store, download_dir: Path, *, limit: int = 8,
-                                on_progress=None) -> dict[str, int]:
+                                on_progress=None, domestic_only: bool = False) -> dict[str, int]:
     result = dict(checked=0, upgraded=0, skipped=0, failed=0)
-    batch = _upgrade_candidates(store, limit, reserve=True)
+    batch = _upgrade_candidates(store, limit, reserve=True, domestic_only=domestic_only)
     unstarted = {aid for aid, _ in batch}
     try:
         for aid, work_id in batch:
@@ -309,7 +326,8 @@ def upgrade_unverified_articles(store, download_dir: Path, *, limit: int = 8,
     return result
 
 
-def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = False):
+def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = False,
+               priority_weight: float | None = None):
     wid = _work_id(item.get("id"))
     title = (item.get("title") or "").strip()
     abstract = reconstruct_abstract(item.get("abstract_inverted_index"))
@@ -351,37 +369,77 @@ def _save_work(store, folder, item, kind, download_pdf, *, require_pdf: bool = F
         url=url, local_path=str(path), sha256=sha256_bytes(raw), status=status,
         region="cn" if domestic else "overseas",
         source_type="cn_academic" if domestic else "academic_paper",
-        priority_weight=1.6 if domestic else 0.6,
+        priority_weight=priority_weight if priority_weight is not None else (1.6 if domestic else 0.6),
     )
     return category if added else "duplicate"
 
 
+def load_cn_academic_labs(labs_path: Path | None = None) -> list[dict[str, Any]]:
+    path = labs_path or PACKAGE_ROOT / "registry" / "cn_academic_labs.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    labs = data.get("labs") if isinstance(data, dict) else data
+    if not isinstance(labs, list):
+        return []
+    return [lab for lab in labs if isinstance(lab, dict)
+            and re.fullmatch(r"A[0-9]+", str(lab.get("author_id", "")))]
+
+
+def ingest_cn_lab_watchlist(store, download_dir: Path, *, lab: dict[str, Any] | None = None,
+                            labs_path: Path | None = None, page: int = 1, per_page: int = 15,
+                            download_pdf: bool = True, require_pdf: bool = False,
+                            on_progress=None) -> dict[str, Any]:
+    if lab is None:
+        labs = load_cn_academic_labs(labs_path)
+        if not labs:
+            return dict(received=0, usable=0, added=0, downloaded_pdf=0, abstract_only=0,
+                        skipped=0, skipped_no_pdf=0, page=page, keyword="", author_id="")
+        lab = labs[0]
+    return ingest_cn_academic(store, download_dir, lab=lab, page=page, per_page=per_page,
+                              download_pdf=download_pdf, require_pdf=require_pdf, on_progress=on_progress)
+
+
 def ingest_cn_academic(store, download_dir: Path, *, keyword: str = "", page: int = 1,
                        per_page: int = 20, journal_mode: bool = False, download_pdf: bool = True,
-                       require_pdf: bool = False, on_progress=None) -> dict[str, Any]:
-    scope = "authorships.institutions.country_code:CN"
-    search = keyword
-    if journal_mode:
-        scope = "primary_location.source.issn:" + "|".join(CN_TOP_JOURNAL_ISSNS)
-        search = keyword or "factor OR 因子 OR 股票 OR 收益 OR 量化"
-    filt = scope + ",has_abstract:true"
+                       require_pdf: bool = False, on_progress=None,
+                       lab: dict[str, Any] | None = None) -> dict[str, Any]:
+    weight = None
+    if lab is not None:
+        author_id = str(lab.get("author_id", ""))
+        if not re.fullmatch(r"A[0-9]+", author_id):
+            raise ValueError("Invalid OpenAlex author ID")
+        filt = f"authorships.author.id:{author_id},has_abstract:true"
+        weight = max(2.0, float(lab.get("priority_weight", LAB_PRIORITY)))
+    else:
+        scope = "authorships.institutions.country_code:CN"
+        search = keyword
+        if journal_mode:
+            scope = "primary_location.source.issn:" + "|".join(CN_TOP_JOURNAL_ISSNS)
+            search = keyword or "factor OR 因子 OR 股票 OR 收益 OR 量化"
+            filt = f"{scope},has_abstract:true"
+        else:
+            filt = f"{scope},has_abstract:true,{CN_SUBFIELDS}"
+        if search:
+            filt += ",title_and_abstract.search:" + search
     if require_pdf and download_pdf:
         filt += ",open_access.is_oa:true"
     params = {"filter": filt, "sort": "publication_date:desc",
               "page": page, "per-page": per_page}
-    if search:
-        params["search"] = search
     if on_progress:
         on_progress()
     items = _query(**params)["results"]
     result = dict(received=len(items), usable=0, added=0, downloaded_pdf=0, abstract_only=0,
                   skipped=0, skipped_no_pdf=0, page=page, keyword=keyword)
+    if lab is not None:
+        result["author_id"] = author_id
     kind = "cn_journal" if journal_mode else "cn_openalex"
     for item in items:
         if on_progress:
             on_progress()
         category = _save_work(store, Path(download_dir), item, kind, download_pdf,
-                              require_pdf=require_pdf)
+                              require_pdf=require_pdf, priority_weight=weight)
         if category != "irrelevant":
             result["usable"] += 1
         if category == "no_pdf":
@@ -430,7 +488,8 @@ def _new_references(store, refs, seen, limit):
 
 
 def ingest_citation_snowball(store, download_dir: Path, *, max_refs: int = 5,
-                             require_pdf: bool = False, on_progress=None) -> dict[str, Any]:
+                             require_pdf: bool = False, on_progress=None,
+                             domestic_only: bool = False) -> dict[str, Any]:
     result = dict(checked=0, added=0, skipped=0)
     if max_refs <= 0:
         return result
@@ -479,7 +538,10 @@ def ingest_citation_snowball(store, download_dir: Path, *, max_refs: int = 5,
             if wid not in pending:
                 continue
             pending.remove(wid)
-            kind = "cn_openalex" if _authors(item)[1] else "openalex_reference"
+            institution = _authors(item)[1]
+            if domestic_only and not institution:
+                continue  # All unadded references count toward skipped below.
+            kind = "cn_openalex" if institution else "openalex_reference"
             doi = _doi(item.get("doi"))
             if doi:
                 with store.transaction() as conn:
