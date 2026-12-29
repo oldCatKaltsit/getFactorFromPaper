@@ -24,9 +24,9 @@
 4. **方向语义钉死**：`formula_expr` 只忠实表达原文的数学定义，**不要**擅自加负号翻转方向；原文表格若标明“正向/反向”，写入独立字段 `direction`（`"positive"` / `"negative"` / `""`）。
 5. **来源类型（A–F）与证据分级（A/B/C）口径**：
    - **A 因子库清单型**（如含“因子库/因子计算方式”表）与 **B 单因子深度构造型**：优先抽取；**A+C 混合型**（同时含因子库表与近期表现监控表）从因子库表抽构造，表现表只作 `direction` 与 `result_quote` 旁证；**纯 C 类表现监控周报**（无公式/计算方式）不新增因子，直接返回 `article_relevant: false`。
-   - **D 方法论/框架型**（因子择时、因子轮动、因子筛选框架、贝叶斯/ML挑因子、组合构建框架）与 **F 二手转述**：直接拒收（报 `E_METHODOLOGY_FRAMEWORK` 或 `article_relevant: false`），除非同篇明确给出具体因子表达式 + 可核对 IC/ICIR。
+   - **D 方法论/框架型**（因子择时、因子轮动、因子筛选框架、贝叶斯/ML挑因子、组合构建框架）与 **F 二手转述**：直接拒收（报 `E_METHODOLOGY_FRAMEWORK` 或 `article_relevant: false`），除非同篇明确给出具体因子表达式 + 可核对 IC/ICIR；全文核心因子均为黑盒深度学习/高频模型输出且无可复现闭式定义时，直接返回 `article_relevant: false`，勿堆叠 `blocked_candidates`。
    - `evidence_tier`：`A` = 原文给出 IC/Rank IC/ICIR（至少一项）+ 样本区间 + 股票池/频率 + 页/表/图定位；`B` = 构造清晰但原文仅给分层/多空/MFE 收益或无 IC/ICIR；`C` = 构造依赖未公开模型/高频数据/研报全文语料（待开发）。
-   - **Rank IC ≠ ICIR**，量纲不同严禁互相折算；**年化/多空/MFE/超额收益严禁填入 `reported_metric="IC"`**。`reported_metric` 仅允许 `IC` / `Rank IC` / `ICIR` / `Rank ICIR` / `多空年化` / `MFE历史年化` 或空串：`Mean IC` 规范为 `IC`；`日胜率`、`夏普`、`t值` 等非上述枚举指标不硬塞进 `reported_metric`，留空并逐字保留在 `result_quote` 中（对应 `evidence_tier` 用 `B`）；多空/MFE 年化收益统一按百分数格式书写，但**原样保留原文小数位与符号**（原文 `31%` 写 `31%`，原文 `31.0%` 写 `31.0%`，不强行补 `.0` 或四舍五入），不得篡改或为规避校验而刻意留空真实 IC/多空收益。`reported_metric`/`reported_value` 必须与该因子 `formula_expr` 的窗口和构造同表同列，严禁跨窗口或借用其他因子行指标。
+   - **Rank IC ≠ ICIR**，量纲不同严禁互相折算；**年化/多空/MFE/超额收益严禁填入 `reported_metric="IC"`**。`reported_metric` 仅允许 `IC` / `Rank IC` / `ICIR` / `Rank ICIR` / `多空年化` / `MFE历史年化` 或空串：`Mean IC` 规范为 `IC`；`日胜率`、`夏普`、`t值` 等非上述枚举指标不硬塞进 `reported_metric`，留空并逐字保留在 `result_quote` 中（对应 `evidence_tier` 用 `B`）；多空/MFE 年化收益统一按百分数格式书写，但**原样保留原文小数位与符号**（原文 `31%` 写 `31%`，原文 `31.0%` 写 `31.0%`，不强行补 `.0` 或四舍五入），不得篡改或为规避校验而刻意留空真实 IC/多空收益。`reported_metric`/`reported_value` 必须与该因子 `formula_expr` 的窗口和构造同表同列，严禁跨窗口或借用其他因子行指标。`result_quote` 必须逐字连续包含指标词元与 `reported_value` 数值词元（如 `Rank IC 0.153`、`多空年化 31.0%`），不得跨行拼接；多空/MFE 年化必须带 `%`，原文为小数或倍数时换算为百分数，`result_quote` 保留原数字并保持原顺序。
 6. **严格区分截面与时序**：
    - 截面排名用 `rank(x)`（1 个参数）；时序分位用 `ts_rank(x, d)`（2 个参数）。
    - 双参取大/分母保护用 `max(x, 1e-8)`；窗口最大用 `ts_max(x, d)`。

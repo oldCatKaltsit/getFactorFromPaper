@@ -229,6 +229,12 @@ def _report_priority(org: str, title: str) -> tuple[int, bool]:
     return {"tier1": 2, "tier2": 1}.get(tier, 0), bool(_QUANT.search(title))
 
 
+_RECAP_EXCLUDE = re.compile(r"周报|日报|周评|晨会|早参|跟踪|速览|点评|早知道|行情播报|快讯|追踪|摘要|精要|概览", re.I)
+_STRONG_FACTOR_STUDY = re.compile(
+    r"多因子|单因子|选股因子|量价因子|因子构建|因子挖掘|因子库|四因子|Smart\s*Beta|ETF轮动|基本面量化", re.I
+)
+
+
 def matches_cn_metadata(title: str, source_kind: str) -> bool:
     """Admit dedicated ETF and 华年 studies without requiring a separate factor keyword."""
     etf = ETF_TOPIC.search(title)
@@ -239,6 +245,9 @@ def matches_cn_metadata(title: str, source_kind: str) -> bool:
     decision = classify_article_metadata(subject, source_kind=source_kind)
     if decision.keep:
         return True
+    if _STRONG_FACTOR_STUDY.search(title) and not _RECAP_EXCLUDE.search(title) and not _NOISE.search(title):
+        if not re.search(r"高频|微结构|做市|招聘|high[- ]frequency|microstructure|\btick\b", title, re.I):
+            return True
     huanian = source_kind == "cn_industry" and HUANIAN.search(title)
     return bool((etf or huanian) and not decision.matched_signals and not _NOISE.search(title))
 
@@ -285,11 +294,11 @@ def ingest_eastmoney_api(store, folder: Path, cfg: dict[str, Any], *, page: int 
     limit = max_downloads if max_downloads is not None else int(cfg.get("report_downloads", 0))
     end_time = (date.today() + timedelta(days=7)).isoformat()
     if qtype == 2:
-        url = ("https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2020-01-01"
+        url = ("https://reportapi.eastmoney.com/report/jg?pageSize=100&beginTime=2016-01-01"
                f"&endTime={end_time}&pageNo={page}&qType=2")
     elif qtype == 1:
         url = (f"https://reportapi.eastmoney.com/report/list?pageNo={page}&pageSize=100"
-               f"&qType=1&beginTime=2020-01-01&endTime={end_time}")
+               f"&qType=1&beginTime=2016-01-01&endTime={end_time}")
     else:
         raise ValueError("qtype must be 1 or 2")
     if on_progress:

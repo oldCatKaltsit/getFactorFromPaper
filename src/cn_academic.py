@@ -109,6 +109,10 @@ def _mailto():
             or "quant-research@agentmatrix.local").strip()
 
 
+def _api_key():
+    return (os.getenv("OPENALEX_API_KEY") or "").strip()
+
+
 def _retry_delay(header, attempt):
     if header:
         try:
@@ -137,7 +141,8 @@ def _paced_read(request, limit, is_api):
                 if is_api and now < _RATE_LIMITED_UNTIL:
                     raise HTTPError(url, 429, "OpenAlex shared cooldown active", {}, None)
                 slot = max(now, _NEXT_REQUEST.get(host, 0.0))
-                _NEXT_REQUEST[host] = slot + (0.25 if is_api else 0.05)
+                api_interval = 0.25 if _api_key() else 1.0
+                _NEXT_REQUEST[host] = slot + (api_interval if is_api else 0.05)
             if slot > now:
                 time.sleep(slot - now)
         if is_api and is_openalex_cooling_down():
@@ -156,9 +161,11 @@ def _paced_read(request, limit, is_api):
                 return data
         except HTTPError as exc:
             if is_api and exc.code == 429:
+                header_delay = _retry_delay((exc.headers or {}).get("Retry-After"), 0) if (exc.headers or {}).get("Retry-After") else 0.0
                 with _PACE_LOCK:
                     _CONSECUTIVE_429 += 1
-                    delay = (30, 90, 240)[min(_CONSECUTIVE_429, 3) - 1]
+                    base_delay = (30, 90, 240)[min(_CONSECUTIVE_429, 3) - 1]
+                    delay = min(1800.0, max(float(base_delay), float(header_delay)))
                     _RATE_LIMITED_UNTIL = time.monotonic() + delay
             raise
 
@@ -186,6 +193,9 @@ def _fetch(url, limit):
 
 def _query(path="", **params):
     params.update(mailto=_mailto(), select=_FIELDS)
+    key = _api_key()
+    if key:
+        params["api_key"] = key
     return json.loads(_fetch(_WORKS + path + "?" + urlencode(params), 16_000_000))
 
 

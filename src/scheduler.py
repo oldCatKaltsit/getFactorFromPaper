@@ -556,19 +556,24 @@ class Scheduler:
             from .reports_feed import ingest_eastmoney_api
             primary = qtype == 2
             key = 'em_api_page' if primary else 'em_api_page_2'
-            em_page = _claim_page(key, 300)
+            depth = 600 if primary else 1200
+            step_name = 'eastmoney_api' if primary else 'eastmoney_api_2'
+            em_page = _claim_page(key, depth)
             # 70% history pagination + 30% page 1 latest increment
             page = 1 if not streaming and em_page % 3 == 0 else em_page
             ok = self._scout_step(
-                'eastmoney_api' if primary else 'eastmoney_api_2',
+                step_name,
                 lambda: ingest_eastmoney_api(self.store, downloads / 'eastmoney', cfg,
                                              page=page, qtype=qtype, on_progress=self.progress),
                 f"{'策略金工' if primary else '行业量化'}第 {page} 页",
                 agent_id=agent or (em_agent if primary else 'scout-eastmoney-2'),
             )
-            if ok and not streaming:
-                with self._lock:
-                    s[key] = em_page % 300 + 1
+            with self._lock:
+                res = self.result.get(step_name) or {}
+                if ok and page > 1 and res.get('received') == 0:
+                    s[key] = 1
+                elif ok and not streaming:
+                    s[key] = em_page % depth + 1
 
         def _run_sina(agent='scout-sina' if 'scout-sina' in ids else em_agent, *, kind='strategy'):
             from .reports_feed import ingest_sina_reports
@@ -584,7 +589,10 @@ class Scheduler:
                 f"{'策略' if kind == 'strategy' else '最新'}公开研报第 {page} 页", agent_id=agent,
             )
             with self._lock:
-                if ok and not streaming:
+                res = self.result.get(step_name) or {}
+                if ok and page > 1 and res.get('received') == 0:
+                    s[page_key] = 1
+                elif ok and not streaming:
                     s[page_key] = sp % 200 + 1
                 if kind == 'strategy':
                     s['next_sina'] = time.time() + (period if ok else self.retry_after)
@@ -603,8 +611,11 @@ class Scheduler:
                                                     start=offset, max_results=size, on_progress=self.progress, **kwargs),
                 f"偏移 {offset}", agent_id=agent,
             )
-            if ok and not streaming:
-                with self._lock:
+            with self._lock:
+                res = self.result.get('cn_arxiv') or {}
+                if ok and offset > 0 and res.get('received') == 0:
+                    s['cn_arxiv_offset'] = 0
+                elif ok and not streaming:
                     s['cn_arxiv_offset'] = (offset + size) % (size * max(1, cfg['history_pages']))
 
         def _run_academic(name, agent, journal):
@@ -748,15 +759,15 @@ class Scheduler:
         if cfg.get('cn_academic_enabled', False):
             academic = [sid for sid in ids if sid.startswith('scout-cn_academic')] or [em_agent]
             if due('next_cn_acad'):
-                for idx, agent in enumerate(academic):
-                    name = 'cn_academic' if idx == 0 else f'cn_academic_{idx + 1}'
-                    tasks[name] = partial(_run_academic, name, agent=agent, journal=False)
-                if streaming or 'scout-cn_journal' in ids:
-                    tasks['cn_journal'] = partial(_run_academic, 'cn_journal', agent='scout-cn_journal', journal=True)
                 if cfg.get('cn_lab_watchlist_enabled', True):
                     labs = cn_academic.load_cn_academic_labs()
                     if labs:
                         tasks['cn_lab_watchlist'] = partial(_run_lab, labs)
+                if streaming or 'scout-cn_journal' in ids:
+                    tasks['cn_journal'] = partial(_run_academic, 'cn_journal', agent='scout-cn_journal', journal=True)
+                for idx, agent in enumerate(academic):
+                    name = 'cn_academic' if idx == 0 else f'cn_academic_{idx + 1}'
+                    tasks[name] = partial(_run_academic, name, agent=agent, journal=False)
             if now >= s.get('next_snowball', 0):
                 tasks['cn_snowball'] = _run_snowball
         if count and ((streaming and keys) or (not streaming and now >= s.get('rate_limited_until', 0))):

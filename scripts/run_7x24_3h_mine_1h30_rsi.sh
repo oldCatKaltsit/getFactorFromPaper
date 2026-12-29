@@ -69,12 +69,22 @@ trap cleanup TERM INT
 
 push_pages_snapshot() {
     local label="$1"
+    local sig_file="${MINER_DIR}/runs/.last_pages_sig"
+    local cur_sig
+    cur_sig=$("${PYTHON_BIN}" -c "import sqlite3; c=sqlite3.connect('file:${MINER_DIR}/runs/state.sqlite?mode=ro', uri=True); f=c.execute('SELECT count(*) FROM factors').fetchone()[0]; a=c.execute('SELECT count(*) FROM articles').fetchone()[0]; print(f'{f}:{a}')" 2>/dev/null || echo "")
+    if [[ -n "${cur_sig}" && -f "${sig_file}" && "$(cat "${sig_file}" 2>/dev/null)" == "${cur_sig}" ]]; then
+        log "[PAGES][${label}] Unchanged (${cur_sig} factors:articles), skipping empty push."
+        return 0
+    fi
     log "[PAGES][${label}] Exporting and pushing sanitized snapshot to gh-pages..."
     (
         cd "${MINER_DIR}"
         "${PYTHON_BIN}" scripts/export_pages_snapshot.py --push
     )
     local rc=$?
+    if [[ "${rc}" -eq 0 && -n "${cur_sig}" ]]; then
+        printf '%s\n' "${cur_sig}" > "${sig_file}"
+    fi
     log "[PAGES][${label}] Snapshot push exited with rc=${rc}"
     return 0
 }
@@ -161,12 +171,17 @@ run_rsi_90m() {
         local now
         now=$(date +%s)
         local rem=$(( end_ts - now ))
-        if [ "${rem}" -le 60 ]; then
-            if [ "${rem}" -gt 0 ]; then
-                log "[CYCLE ${cycle}][RSI] Remaining ${rem}s <= 60s; waiting out final seconds."
-                sleep "${rem}"
+        # Avoid launching a short tail RSI run that cannot finish baseline Dev + Holdout (<25m).
+        if [ "${rem}" -lt 1500 ]; then
+            if [ "${sub}" -gt 0 ]; then
+                if [ "${rem}" -gt 0 ]; then
+                    log "[CYCLE ${cycle}][RSI] Remaining ${rem}s (<25m) after ${sub} run(s); waiting out window instead of short restart."
+                    sleep "${rem}"
+                fi
+                break
+            elif [ "${rem}" -le 60 ]; then
+                break
             fi
-            break
         fi
         sub=$(( sub + 1 ))
         local rem_min=$(( (rem + 59) / 60 ))
@@ -199,8 +214,8 @@ run_rsi_90m() {
         log "[CYCLE ${cycle}][RSI #${sub}] Exited with rc=${rc}"
 
         now=$(date +%s)
-        if [ "${now}" -lt $(( end_ts - 60 )) ]; then
-            log "[CYCLE ${cycle}][RSI] Remaining $(( end_ts - now ))s; restarting in 10s..."
+        if [ "${now}" -lt $(( end_ts - 1500 )) ]; then
+            log "[CYCLE ${cycle}][RSI] Remaining $(( end_ts - now ))s (>=25m); restarting in 10s..."
             sleep 10
         fi
     done
