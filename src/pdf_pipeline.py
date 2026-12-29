@@ -29,7 +29,7 @@ DEFAULT_PDF_PARSER_CONFIG = {
     "odl_hybrid_mode": "full",
     "odl_max_formula_pages": 3,
     "odl_max_table_pages": 1,
-    "odl_timeout_sec": 600,
+    "odl_timeout_sec": 180,
     "odl_max_concurrency": 1,
     "odl_java_opts": "-Xmx1024m -XX:ActiveProcessorCount=4",
 }

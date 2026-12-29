@@ -264,7 +264,7 @@ def _write_subset_pdf(raw: bytes, pages: list[int], dest: Path) -> None:
 def _convert_subset(subset_pdf: Path, out_dir: Path, cfg: dict[str, Any]) -> Any:
     import opendataloader_pdf as odl  # type: ignore
 
-    timeout_ms = max(10_000, int(float(cfg.get("odl_timeout_sec", 600)) * 1000))
+    timeout_ms = max(10_000, int(float(cfg.get("odl_timeout_sec", 180)) * 1000))
     java_opts = str(cfg.get("odl_java_opts") or "").strip()
     prev_java_opts = os.environ.get("JAVA_TOOL_OPTIONS")
     if java_opts and not prev_java_opts:
@@ -351,5 +351,7 @@ def refine_document_with_odl(
                 "degraded": False,
             }
         except Exception as exc:
+            with _HEALTH_LOCK:
+                _UNHEALTHY_UNTIL[url] = time.monotonic() + _HEALTH_COOLDOWN_SEC
             LOG.warning("ODL hybrid refinement failed (%s: %s); falling back to fast text", type(exc).__name__, exc)
             return {**empty, "degraded": True}

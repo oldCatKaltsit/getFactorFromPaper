@@ -19,9 +19,11 @@ Environment=MKL_NUM_THREADS=4
 Environment=OPENBLAS_NUM_THREADS=4
 Environment=RAYON_NUM_THREADS=4
 Environment=TOKENIZERS_PARALLELISM=false
+Environment=ODL_STUCK_TIMEOUT_SEC=240
 ExecStart=/opt/quantparaMining/odl-venv/bin/python -u /opt/quantparaMining/agentParaSearch/scripts/odl_hybrid_server.py --host 127.0.0.1 --port 5002 --device cpu --enrich-formula --no-ocr
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=10s
 MemoryHigh=5500M
 MemoryMax=6500M
 StandardOutput=append:/opt/quantparaMining/agentParaSearch/runs/odl_hybrid.log

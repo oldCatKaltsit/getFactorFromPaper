@@ -163,6 +163,7 @@ class Scheduler:
         self.scout_active = 0
         self._cooldowns = {}
         self._channel_errors = Counter()
+        self._dry_streaks = Counter()
         self._shard_turn = 0
         self._region_refresh = 0.0
         self._today = {}
@@ -552,11 +553,37 @@ class Scheduler:
                     s[key] = page % depth + 1
                 return page
 
+        def _advance_report_cursor(key, step_name, page, em_page, depth, stride, res, ok):
+            if not ok:
+                return
+            received = int(res.get('received') or 0)
+            matched = int(res.get('matched') or 0)
+            added = int(res.get('added') or 0)
+            if page > 1 and received == 0:
+                s[key] = 1
+                self._dry_streaks[key] = 0
+                return
+            if received > 0 and matched == 0 and added == 0:
+                self._dry_streaks[key] += 1
+                if self._dry_streaks[key] >= 8:
+                    cur = int(s.get(key, em_page))
+                    nxt = cur + stride
+                    s[key] = 1 if nxt > depth else nxt
+                    self._dry_streaks[key] = 0
+                    if streaming:
+                        self._cooldowns[step_name] = time.time() + 15.0
+                    return
+            else:
+                self._dry_streaks[key] = 0
+            if not streaming:
+                s[key] = em_page % depth + 1
+
         def _run_eastmoney(qtype, agent=None):
             from .reports_feed import ingest_eastmoney_api
             primary = qtype == 2
             key = 'em_api_page' if primary else 'em_api_page_2'
             depth = 600 if primary else 1200
+            stride = 25 if primary else 50
             step_name = 'eastmoney_api' if primary else 'eastmoney_api_2'
             em_page = _claim_page(key, depth)
             # 70% history pagination + 30% page 1 latest increment
@@ -570,10 +597,7 @@ class Scheduler:
             )
             with self._lock:
                 res = self.result.get(step_name) or {}
-                if ok and page > 1 and res.get('received') == 0:
-                    s[key] = 1
-                elif ok and not streaming:
-                    s[key] = em_page % depth + 1
+                _advance_report_cursor(key, step_name, page, em_page, depth, stride, res, ok)
 
         def _run_sina(agent='scout-sina' if 'scout-sina' in ids else em_agent, *, kind='strategy'):
             from .reports_feed import ingest_sina_reports
@@ -590,10 +614,7 @@ class Scheduler:
             )
             with self._lock:
                 res = self.result.get(step_name) or {}
-                if ok and page > 1 and res.get('received') == 0:
-                    s[page_key] = 1
-                elif ok and not streaming:
-                    s[page_key] = sp % 200 + 1
+                _advance_report_cursor(page_key, step_name, page, sp, 200, 15, res, ok)
                 if kind == 'strategy':
                     s['next_sina'] = time.time() + (period if ok else self.retry_after)
 
@@ -908,13 +929,14 @@ class Scheduler:
                             upgrade_slots = (len(candidates) + 7) // 8
                             next_upgrade_check = time.monotonic() + 1.0
                         limits = {
-                            'eastmoney_api': reports, 'eastmoney_api_2': reports, 'sina_reports': reports,
+                            'eastmoney_api': reports, 'eastmoney_api_2': reports,
+                            'sina_reports': reports, 'sina_latest': max(2, reports // 2),
                             'cn_arxiv': max(4, workers // 6), 'arxiv': max(4, workers // 5),
                             'unverified': min(upgrades, counts['unverified'] + upgrade_slots),
                             'crossref': max(1, compute_region_quota(workers, ratio)[1] - 1),
                         }
                         elastic_limits = dict(limits)
-                        for ch in ('eastmoney_api', 'eastmoney_api_2', 'sina_reports', 'cn_arxiv', 'arxiv'):
+                        for ch in ('eastmoney_api', 'eastmoney_api_2', 'sina_reports', 'sina_latest', 'cn_arxiv', 'arxiv'):
                             if ch in tasks:
                                 elastic_limits[ch] = max(limits.get(ch, 1), workers)
                         for slot in slots:
