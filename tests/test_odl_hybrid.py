@@ -294,5 +294,64 @@ class TestHybridMergeAndEvidenceGrounding(unittest.TestCase):
         self.assertTrue(ev.verified, ev.notes)
 
 
+class TestOdlWatchdogAndFailureCooldown(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_odl_state()
+
+    def tearDown(self) -> None:
+        reset_odl_state()
+
+    def test_convert_failure_sets_health_cooldown(self) -> None:
+        from src.pdf_pipeline import DEFAULT_PDF_PARSER_CONFIG
+
+        self.assertEqual(DEFAULT_PDF_PARSER_CONFIG["odl_timeout_sec"], 180)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pdf = tmp / "paper.pdf"
+            pages = ["Intro.", "Formula:\nα = ∑ x\n(1)\n"]
+            _make_text_pdf(pdf, pages)
+            raw = pdf.read_bytes()
+            sha = sha256_bytes(raw)
+            url = "http://127.0.0.1:5002"
+            cfg = {"odl_hybrid_enabled": True, "odl_hybrid_url": url}
+            with (
+                patch.object(odl_hybrid, "_check_service_health", return_value=True),
+                patch.object(odl_hybrid, "_convert_subset", side_effect=RuntimeError("boom")),
+            ):
+                res = refine_document_with_odl(raw=raw, sha256=sha, pages=pages, cache_dir=tmp / ".cache", cfg=cfg)
+            self.assertTrue(res["degraded"])
+            self.assertGreater(odl_hybrid._UNHEALTHY_UNTIL.get(url, 0.0), time.monotonic())
+
+    def test_stuck_watchdog_triggers_exit_only_when_hung(self) -> None:
+        from scripts.odl_hybrid_server import install_stuck_watchdog
+
+        class FakeConverter:
+            def convert(self, source):
+                if source == "hang.pdf":
+                    time.sleep(0.25)
+                return f"ok:{source}"
+
+        exits: list[int] = []
+        stop = install_stuck_watchdog(
+            timeout_sec=0.06,
+            converter_cls=FakeConverter,
+            exit_fn=lambda code: exits.append(code),
+            poll_interval=0.01,
+        )
+        assert stop is not None
+        try:
+            conv = FakeConverter()
+            self.assertEqual(conv.convert("fast.pdf"), "ok:fast.pdf")
+            time.sleep(0.08)
+            self.assertEqual(exits, [])
+
+            t = threading.Thread(target=conv.convert, args=("hang.pdf",))
+            t.start()
+            t.join(timeout=1.0)
+            self.assertEqual(exits, [137])
+        finally:
+            stop.set()
+
+
 if __name__ == "__main__":
     unittest.main()

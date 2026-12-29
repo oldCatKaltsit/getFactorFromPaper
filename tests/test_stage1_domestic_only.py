@@ -98,3 +98,25 @@ class DomesticOnlyTests(unittest.TestCase):
         with self.store.transaction() as conn:
             statuses = dict(conn.execute("SELECT article_id, status FROM articles"))
             self.assertEqual(statuses, {"domestic": "READY", "abroad": "UNVERIFIED"})
+
+    def test_report_dry_streak_leapfrogs_and_wraps(self):
+        self.settings["report_index"] = True
+        self.settings["report_downloads"] = 8
+        self.settings["eastmoney_api_enabled"] = True
+        self.job.state["em_api_page"] = 10
+        tasks = self.job._scout_tasks(streaming=True, pending=0)
+        dry_res = {"received": 100, "matched": 0, "added": 0, "skipped": 0, "failed": 0, "page": 1, "qtype": 2}
+        with patch("src.reports_feed.ingest_eastmoney_api", return_value=dry_res):
+            for _ in range(8):
+                tasks["eastmoney_api"]()
+        # 10 -> 18 claimed over 8 calls, then leapfrog +25 => 43 and 15s cooldown set
+        self.assertEqual(self.job.state["em_api_page"], 43)
+        self.assertGreater(self.job._cooldowns.get("eastmoney_api", 0.0), 0.0)
+        self.assertEqual(self.job._dry_streaks["em_api_page"], 0)
+
+        # Near depth=600, another dry streak wraps cleanly back to page 1.
+        self.job.state["em_api_page"] = 580
+        with patch("src.reports_feed.ingest_eastmoney_api", return_value=dry_res):
+            for _ in range(8):
+                tasks["eastmoney_api"]()
+        self.assertEqual(self.job.state["em_api_page"], 1)
