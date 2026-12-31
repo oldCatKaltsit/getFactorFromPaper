@@ -26,7 +26,7 @@
    - **A 因子库清单型**（如含“因子库/因子计算方式”表）与 **B 单因子深度构造型**：优先抽取；**A+C 混合型**（同时含因子库表与近期表现监控表）从因子库表抽构造，表现表只作 `direction` 与 `result_quote` 旁证；**纯 C 类表现监控周报**（无公式/计算方式）不新增因子，直接返回 `article_relevant: false`。
    - **D 方法论/框架型**（因子择时、因子轮动、因子筛选框架、贝叶斯/ML挑因子、组合构建框架）与 **F 二手转述**：直接拒收（报 `E_METHODOLOGY_FRAMEWORK` 或 `article_relevant: false`），除非同篇明确给出具体因子表达式 + 可核对 IC/ICIR；全文核心因子均为黑盒深度学习/高频模型输出且无可复现闭式定义时，直接返回 `article_relevant: false`，勿堆叠 `blocked_candidates`。
    - `evidence_tier`：`A` = 原文给出 IC/Rank IC/ICIR（至少一项）+ 样本区间 + 股票池/频率 + 页/表/图定位；`B` = 构造清晰但原文仅给分层/多空/MFE 收益或无 IC/ICIR；`C` = 构造依赖未公开模型/高频数据/研报全文语料（待开发）。
-   - **Rank IC ≠ ICIR**，量纲不同严禁互相折算；**年化/多空/MFE/超额收益严禁填入 `reported_metric="IC"`**。`reported_metric` 仅允许 `IC` / `Rank IC` / `ICIR` / `Rank ICIR` / `多空年化` / `MFE历史年化` 或空串：`Mean IC` 规范为 `IC`；`日胜率`、`夏普`、`t值` 等非上述枚举指标不硬塞进 `reported_metric`，留空并逐字保留在 `result_quote` 中（对应 `evidence_tier` 用 `B`）；多空/MFE 年化收益统一按百分数格式书写，但**原样保留原文小数位与符号**（原文 `31%` 写 `31%`，原文 `31.0%` 写 `31.0%`，不强行补 `.0` 或四舍五入），不得篡改或为规避校验而刻意留空真实 IC/多空收益。`reported_metric`/`reported_value` 必须与该因子 `formula_expr` 的窗口和构造同表同列，严禁跨窗口或借用其他因子行指标。`result_quote` 必须逐字包含指标词元与 `reported_value` 数值词元（如 `Rank IC 0.153`、`多空年化 31.0%`），且 `reported_value` 与引文数值逐字符一致（含小数位与百分号）；若指标列名在表头而数值在数据行，逐字复制“该指标表头行+该因子数据行”的连续表格片段（保留原换行），禁止只复制数据行或非连续拼接；多空/MFE 年化必须带 `%`，原文为小数或倍数时换算为百分数，`result_quote` 保留原数字并保持原顺序。
+   - **Rank IC ≠ ICIR**，量纲不同严禁互相折算；**年化/多空/MFE/超额收益严禁填入 `reported_metric="IC"`**。`reported_metric` 仅允许 `IC` / `Rank IC` / `ICIR` / `Rank ICIR` / `多空年化` / `MFE历史年化` 或空串：`Mean IC` 规范为 `IC`；`日胜率`、`夏普`、`t值` 等非上述枚举指标不硬塞进 `reported_metric`，留空并逐字保留在 `result_quote` 中（对应 `evidence_tier` 用 `B`）；多空/MFE 年化收益**逐字符照抄原文数值**（`31%` 写 `31%`，`31.0%` 写 `31.0%`，不补零、不四舍五入、不折算）；原文以小数给出时按百分数书写且 `result_quote` 同时保留原数字串；若表头与数据行分离，复制连续“表头行+该因子行”，确保 `result_quote` 与 `reported_metric`/`reported_value` 词元逐字符对应。不得篡改或为规避校验而刻意留空真实 IC/多空收益。`reported_metric`/`reported_value` 必须与该因子 `formula_expr` 的窗口和构造同表同列，严禁跨窗口或借用其他因子行指标。`result_quote` 必须逐字包含指标词元与 `reported_value` 数值词元（如 `Rank IC 0.153`、`多空年化 31.0%`），且 `reported_value` 与引文数值逐字符一致（含小数位与百分号）；若指标列名在表头而数值在数据行，逐字复制“该指标表头行+该因子数据行”的连续表格片段（保留原换行），禁止只复制数据行或非连续拼接；多空/MFE 年化必须带 `%`，原文为小数或倍数时换算为百分数，`result_quote` 保留原数字并保持原顺序。
 6. **严格区分截面与时序**：
    - 截面排名用 `rank(x)`（1 个参数）；时序分位用 `ts_rank(x, d)`（2 个参数）。
    - 双参取大/分母保护用 `max(x, 1e-8)`；窗口最大用 `ts_max(x, d)`。
@@ -48,6 +48,8 @@
 
 ## 二、官方标准字段与算子白名单
 - **标准小写字段**：`close`, `open`, `high`, `low`, `volume`, `amount`, `returns`, `turn`, `vwap`, `cap`, `float_shares`, `index_returns`, `industry`, `np_ttm`, `np_q`, `revenue`, `net_assets`, `total_assets`, `cfo`, `eps`, `pe_ttm`, `pb`, `roe`, `ep`, `bm`
+  - `formula_expr` 中只允许出现以上标准字段及其运算组合；原文自造的衍生字段/缩写（如 `ivs_convexity`、`btx_ljv_7_5`、`bakshi_kurt` 等）若无法用标准字段展开，禁止直接写入 `formula_expr`，改为放入 `blocked_candidates` 报 `E_MISSING_FIELD`；白名单之外的新算子名（如 `skew`/`ema`）仍须保留在 `formula_expr` 供下游闭环。
+  - 时序趋势/多头排列类无需引入“时间序号”字段，直接用 `ts_rank(x, d)` 或 `correlation(x, close, d)` 表达。
 - **P0/P1/P2 标准算子**：
   - 基础数学：`add`, `sub`, `mul`, `div`, `log`, `abs`, `sqrt`, `sign`, `max`, `min`
   - 时间序列：`delay(x,d)`, `delta(x,d)`, `ts_mean(x,d)`, `ts_std(x,d)`, `ts_max(x,d)`, `ts_min(x,d)`, `ts_sum(x,d)`, `ts_median(x,d)`, `ts_rank(x,d)`, `product(x,d)`
